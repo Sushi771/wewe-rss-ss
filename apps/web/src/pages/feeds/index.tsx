@@ -1,4 +1,3 @@
-import { ChannelTaskControls } from './channel-task-controls';
 import { Modal, Tooltip } from '@web/components/AppOverlays';
 import {
   ContentExportScope,
@@ -28,7 +27,6 @@ import { refreshFeedViews } from '@web/utils/refresh-feed-view';
 import { useMemo, useState, useEffect, useRef } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { toast } from 'sonner';
-import dayjs from 'dayjs';
 import {
   acceptanceMode,
   privateOnlineMode,
@@ -40,7 +38,6 @@ import FeedAvatar from '@web/components/FeedAvatar';
 import LocalCollection from './collection';
 import SubscriptionTasks from './subscription-tasks';
 import ManualRefreshProgress from './manual-refresh-progress';
-import CacheSyncStatus from './cache-sync-status';
 import ArticleDateFilter from '@web/components/ArticleDateFilter';
 import { dateSelectionFilter } from '@web/utils/article-date-selection';
 import { useFeedBrowseState } from '@web/utils/use-feed-browse-state';
@@ -201,7 +198,7 @@ const Feeds = () => {
               ),
           )
         ) {
-          toast.warning('更新需要处理，请查看暂停状态');
+          toast.warning('部分公众号更新暂停，请查看进度');
         } else if (
           finished.some((batch) =>
             batch.items.some(
@@ -209,12 +206,12 @@ const Feeds = () => {
             ),
           )
         ) {
-          toast.warning('文章已同步，部分正文或图片尚未确认完整');
+          toast.warning('文章已更新，部分图片待补齐');
         }
         try {
           await refreshSavedSubscriptions(false);
         } catch {
-          toast.warning('更新已结束，列表读取失败，请手动刷新');
+          toast.warning('更新已完成，请刷新页面查看最新列表');
         }
       }
     },
@@ -504,11 +501,9 @@ const Feeds = () => {
       );
       if (receipt.unconfirmed) {
         exportCancelled.current = true;
-        exportNotices.add(
-          '部分导出结果尚未确认，已停止后续导出。请先检查保存目录；已有文件会保留，不会自动重试。',
-        );
+        exportNotices.add('部分导出未确认，已停止后续导出，请检查保存目录。');
       }
-      const message = `${exportCancelled.current ? '已停止后续导出：' : ''}新增 ${counts.new} · 跳过 ${counts.skipped} · 补齐 ${counts.repaired} · 失败 ${counts.failed}`;
+      const message = `${exportCancelled.current ? '已停止导出：' : ''}新增 ${counts.new} · 跳过 ${counts.skipped} · 补齐 ${counts.repaired} · 失败 ${counts.failed}`;
       setExportResult(message);
       const notify =
         counts.failed || exportCancelled.current
@@ -523,16 +518,15 @@ const Feeds = () => {
         );
     } catch {
       if (exportStarted) {
-        const message = `导出中断，已停止：新增 ${counts.new} · 跳过 ${counts.skipped} · 补齐 ${counts.repaired} · 失败 ${counts.failed}`;
+        const message = `导出中断：新增 ${counts.new} · 跳过 ${counts.skipped} · 补齐 ${counts.repaired} · 失败 ${counts.failed}`;
         setExportResult(message);
         toast.warning(message, {
-          description: '部分结果尚未确认，请先检查保存目录；不会自动重试。',
+          description: '请检查保存目录中已导出的文件。',
         });
       } else {
-        setExportResult('未能取得完整导出范围，请重试');
-        toast.error('未能取得完整导出范围', {
-          description:
-            '请缩小范围或稍后重试；单次最多导出 5000 篇，已有文件会保留。',
+        setExportResult('获取导出列表失败，请重试');
+        toast.error('获取导出列表失败', {
+          description: '请缩小范围或稍后重试（单次最多导出 5000 篇）。',
         });
       }
     } finally {
@@ -712,28 +706,24 @@ const Feeds = () => {
       // Persist the complete input once; the server owns serial execution.
       const batch = await addSubscriptionBatch({ articleUrls: wxsLinks });
       setWxsLink((current) => (current === wxsLink ? '' : current));
-      setAddMessages([
-        `已保存 ${batch.items.length} 条链接，后台将依次处理。关闭窗口后仍会继续。`,
-      ]);
+      setAddMessages([`已提交 ${batch.items.length} 条链接，后台正在处理。`]);
       try {
         await queryUtils.feed.subscriptionBatches.invalidate();
       } catch {
         setAddMessages((previous) => [
           ...previous,
-          '进度暂未显示，请重新读取进度，不要重复提交。',
+          '进度刷新失败，请稍后刷新页面查看。',
         ]);
       }
     } catch {
-      setAddMessages([
-        '提交结果暂未确认，链接已保留。请先查看添加进度，不要重复提交。',
-      ]);
+      setAddMessages(['提交未确认，请先查看添加进度再决定是否重试。']);
       try {
         await queryUtils.feed.subscriptionBatches.invalidate();
       } catch {
         /* A read failure must never replay the submitted batch. */
       }
       if (!cancelSubscriptions.current)
-        toast.warning('请先核对添加进度，避免重复提交');
+        toast.warning('提交未确认，请先查看添加进度');
     } finally {
       addingSubscriptions.current = false;
       setIsAddingSubscriptions(false);
@@ -804,46 +794,15 @@ const Feeds = () => {
     currentUpdate?.status === 'blocked';
   const collectionRoute = currentMpInfo?.collectionRoute;
   const collectionChannel = collectionRoute?.channel;
-  const collectionChannelLabel = acceptanceMode
-    ? '号名搜索更新尚未接通（隔离试用）'
-    : collectionChannel
-      ? {
-          wechat2rss: 'Wechat2RSS 私有实例',
-          unavailable: '暂无可用通道',
-        }[collectionChannel]
-      : '等待获取通道状态';
-  const collectionSelectionLabel = acceptanceMode
-    ? '未启用生产来源'
-    : collectionRoute
-      ? {
-          saved: '已保存',
-          environment: '旧环境配置',
-          legacy: '兼容旧配置',
-          invalid: '配置无效',
-        }[collectionRoute.selectedBy]
-      : '';
-  const collectionDescription = acceptanceMode
-    ? '自主发现26条；已核验原文缓存2篇，近期待核验3篇。普通更新未发请求；正文来源受限，已有缓存和下载可检查。搜索覆盖不保证完整。'
-    : collectionChannel === 'wechat2rss'
-      ? '更新请求提交后，上游检查与现存缓存同步分别确认；缓存有内容不代表本轮采集完成。正文和图片以实际保存结果为准。'
-      : collectionChannel === 'unavailable'
-        ? collectionRoute?.selectedBy === 'invalid'
-          ? '采集通道配置无效；“更新”和定时任务会记录阻塞。已有数据和导出仍可使用。'
-          : '尚无可用的内置列表通道；“更新”和定时任务会记录阻塞，不读取旧本地目录。已有数据和导出仍可使用。'
-        : '正在获取后续更新使用的通道。';
 
   const readingStatus =
     currentMpInfo?.status === 0
       ? '已停用'
       : updateFailed
-        ? '更新未完成，已有内容保留'
+        ? '更新失败'
         : collectionChannel === 'unavailable'
-          ? '更新来源未就绪'
-          : currentUpdate?.status === 'partial'
-            ? '部分内容已保存'
-            : currentUpdate
-              ? '已读取当前内容'
-              : '查看已存目录';
+          ? '暂不可更新'
+          : '';
 
   const handleExportOpml = async (ev) => {
     ev.preventDefault();
@@ -1295,7 +1254,6 @@ const Feeds = () => {
           ) : null}
         </div>
         <div className="mac-content feed-content !min-w-0 !overflow-y-auto">
-          <ChannelTaskControls channel="wechat" />
           <SubscriptionTasks
             feeds={feedData?.items || []}
             adding={isAddingSubscriptions}
@@ -1307,8 +1265,8 @@ const Feeds = () => {
             onChange={() => manualBatches.refetch()}
           />
           {manualBatches.error && (
-            <p role="alert" className="text-xs">
-              全部更新进度查询失败，请刷新页面核对原批次；不会自动重新提交。
+            <p role="alert" className="px-3 py-1 text-xs text-red-600">
+              更新进度读取失败，请刷新页面。
             </p>
           )}
           <SubscriptionToolbar>
@@ -1320,7 +1278,7 @@ const Feeds = () => {
                     : '加载中...'
                   : '全部'}
               </span>
-              {currentMpInfo && (
+              {currentMpInfo && readingStatus && (
                 <span
                   role={updateFailed ? 'alert' : 'status'}
                   className={
@@ -1443,7 +1401,7 @@ const Feeds = () => {
                         主动检查公众号
                       </Button>
                     )}
-                  <Tooltip content={collectionDescription}>
+                  <Tooltip content="更新当前公众号">
                     <Button
                       size="sm"
                       className="mac-btn-outline"
@@ -1509,15 +1467,13 @@ const Feeds = () => {
                               duration: 3000,
                             });
                           else if (failed)
-                            toast.error(
-                              '更新未完成，已有内容保留；可再次点击更新本号重试。',
-                              { id: `refresh:${mpId}` },
-                            );
+                            toast.error('更新失败，请稍后重试', {
+                              id: `refresh:${mpId}`,
+                            });
                           else
-                            toast.warning(
-                              '部分内容已保存，请查看来源与更新详情。',
-                              { id: `refresh:${mpId}` },
-                            );
+                            toast.warning('部分文章更新未完成', {
+                              id: `refresh:${mpId}`,
+                            });
 
                           refreshFeedbackTimers.current.set(
                             mpId,
@@ -1539,10 +1495,9 @@ const Feeds = () => {
                             'error',
                             e instanceof Error ? e.message : '更新失败',
                           );
-                          toast.error(
-                            '更新未完成，已有内容保留；可再次点击更新本号重试。',
-                            { id: `refresh:${mpId}` },
-                          );
+                          toast.error('更新失败，请稍后重试', {
+                            id: `refresh:${mpId}`,
+                          });
                         } finally {
                           finishManualRefresh(mpId, token);
                         }
@@ -1669,17 +1624,7 @@ const Feeds = () => {
               <SubscriptionMore key={currentMpId}>
                 {currentMpInfo ? (
                   <div className="mr-4 flex items-center gap-4">
-                    <div className="hidden whitespace-nowrap text-[14px] font-light text-neutral-400 lg:block">
-                      更新通道：{collectionChannelLabel}
-                    </div>
-
-                    <Tooltip
-                      content={
-                        collectionChannel === 'wechat2rss'
-                          ? '定时使用同一后台来源；全局定时任务仍需在服务端启用。'
-                          : '尚无可用的后台来源；定时任务会记录阻塞状态'
-                      }
-                    >
+                    <Tooltip content="开启或停用定时更新">
                       <div className="flex items-center">
                         <Switch
                           size="sm"
@@ -1691,7 +1636,9 @@ const Feeds = () => {
                             await refetchFeedList();
                           }}
                           isSelected={currentMpInfo?.status === 1}
-                        />
+                        >
+                          定时更新
+                        </Switch>
                       </div>
                     </Tooltip>
 
@@ -1890,59 +1837,8 @@ const Feeds = () => {
               role="status"
               className="shrink-0 px-3 py-1 text-xs text-neutral-500"
             >
-              暂无法读取最新列表，已有内容保留；恢复连接后自动检查。
+              暂无法刷新列表，稍后将自动重试。
             </p>
-          )}
-          {currentMpInfo && collectionChannel === 'wechat2rss' && (
-            <CacheSyncStatus
-              key={`cache-status:${currentMpId}`}
-              feedId={currentMpId}
-            />
-          )}
-          {currentMpInfo && (
-            <details
-              key={`source-details:${currentMpId}`}
-              className="feed-reading-details shrink-0 border-b border-neutral-200 text-xs dark:border-neutral-700"
-            >
-              <summary className="cursor-pointer px-3 py-1 text-neutral-500">
-                来源与更新详情
-              </summary>
-              {currentMpInfo && (
-                <div
-                  role={updateFailed ? 'alert' : 'status'}
-                  className="border-b border-neutral-200 bg-neutral-50 px-4 py-3 text-sm dark:border-neutral-700 dark:bg-neutral-900"
-                >
-                  <p
-                    className={
-                      collectionChannel === 'unavailable'
-                        ? 'font-medium text-orange-700 dark:text-orange-300'
-                        : 'font-medium'
-                    }
-                  >
-                    普通更新通道：{collectionChannelLabel}
-                    {collectionSelectionLabel
-                      ? ` · ${collectionSelectionLabel}`
-                      : ''}
-                  </p>
-                  <p className="mt-1 text-neutral-500">
-                    {collectionDescription}
-                  </p>
-                  {currentUpdate && (
-                    <p
-                      className={
-                        updateFailed
-                          ? 'mt-1 text-red-600'
-                          : 'mt-1 text-neutral-500'
-                      }
-                    >
-                      最近操作{' '}
-                      {dayjs(currentUpdate.time).format('YYYY-MM-DD HH:mm:ss')}
-                      ：{currentUpdate.message}
-                    </p>
-                  )}
-                </div>
-              )}
-            </details>
           )}
           {isSearchOpen && (
             <div
@@ -2003,30 +1899,6 @@ const Feeds = () => {
             </div>
           )}
 
-          <div
-            className="flex flex-wrap items-center gap-2 px-3 py-1 text-xs"
-            role="status"
-          >
-            <button
-              type="button"
-              className="hover:bg-default-100 rounded px-2 py-1 text-sm"
-              onClick={() => {
-                void queryUtils.article.list.reset();
-                clearBrowseState();
-                setArticleSelectedIds(new Set());
-              }}
-            >
-              清除筛选与浏览位置
-            </button>
-          </div>
-          <ArticleDateFilter
-            value={articleDates}
-            error={dateError}
-            onChange={(next) => {
-              setArticleDates(next);
-              setArticleSelectedIds(new Set());
-            }}
-          />
           <div className="feed-article-scroll flex-1 overflow-hidden">
             <ArticleList
               key={JSON.stringify([
@@ -2054,6 +1926,34 @@ const Feeds = () => {
               selectedIds={articleSelectedIds}
               isSelectionDisabled={isBatchExporting}
               onSelectionChange={setArticleSelectedIds}
+              dateFilter={
+                <ArticleDateFilter
+                  value={articleDates}
+                  error={dateError}
+                  onChange={(next) => {
+                    setArticleDates(next);
+                    setArticleSelectedIds(new Set());
+                  }}
+                />
+              }
+              resetFilter={
+                search ||
+                articleDates.start ||
+                articleDates.end ||
+                folderFilter !== 'all' ? (
+                  <button
+                    type="button"
+                    className="hover:bg-default-100 rounded px-2 py-1 text-xs text-neutral-500"
+                    onClick={() => {
+                      void queryUtils.article.list.reset();
+                      clearBrowseState();
+                      setArticleSelectedIds(new Set());
+                    }}
+                  >
+                    重置筛选
+                  </button>
+                ) : null
+              }
             />
           </div>
         </div>
@@ -2183,7 +2083,7 @@ const Feeds = () => {
                   autoFocus
                   label="文章链接"
                   placeholder="https://mp.weixin.qq.com/s/…"
-                  description="多个公众号请每行粘贴一个文章链接，每次最多20条。"
+                  description="每行粘贴一个公众号文章链接，最多 20 条。"
                   variant="bordered"
                 />
                 {!addCapability?.available && (
@@ -2191,7 +2091,7 @@ const Feeds = () => {
                     {addCapabilityError
                       ? '服务状态读取失败，请刷新页面后重试。'
                       : defaultAddCapability
-                        ? '订阅服务暂不可用，请先检查服务设置和账号登录。'
+                        ? '订阅服务暂不可用，请检查账号登录状态。'
                         : '正在检查订阅服务…'}
                   </p>
                 )}
@@ -2209,7 +2109,7 @@ const Feeds = () => {
                 )}
                 {isAddingSubscriptions && (
                   <p className="text-default-500 text-xs" role="status">
-                    正在保存添加队列。关闭窗口后仍会继续处理。
+                    正在提交…
                   </p>
                 )}
               </ModalBody>

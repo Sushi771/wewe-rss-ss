@@ -969,6 +969,12 @@ button:active {
   flex-shrink: 0;
   border-bottom: 1px solid var(--mac-separator);
 }
+.feed-filter-bar .content-date-filter {
+  border-bottom: 0;
+}
+.feed-filter-bar .content-date-filter[open] {
+  flex-basis: 100%;
+}
 .content-date-filter summary {
   overflow-wrap: anywhere;
 }
@@ -1460,14 +1466,14 @@ button:active {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 12px;
-  padding: 8px 12px;
-  min-height: 56px;
+  padding: 6px 12px;
+  min-height: 40px;
   max-height: min(45dvh, 320px);
   overflow-y: auto;
   overscroll-behavior: contain;
   contain: paint;
 }
-.xhs-filter-bar .content-date-filter {
+.xhs-filter-bar .content-date-filter[open] {
   flex-basis: 100%;
 }
 .xhs-numeric-filter {

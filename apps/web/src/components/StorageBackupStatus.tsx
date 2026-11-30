@@ -59,6 +59,7 @@ export default function StorageBackupStatus() {
     );
     return () => cancelAnimationFrame(frame);
   }, [hash, key, open, loading, state, error]);
+  if (hash !== '#storage-backup') return null;
   return (
     <details
       ref={details}

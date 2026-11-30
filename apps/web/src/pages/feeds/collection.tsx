@@ -105,22 +105,13 @@ export default function LocalCollection({
         hideCloseButton={busy}
       >
         <ModalContent>
-          <ModalHeader>一次性导入已有文件</ModalHeader>
+          <ModalHeader>导入已有文件</ModalHeader>
           <ModalBody>
-            <ol className="list-decimal space-y-2 pl-5 text-sm">
-              <li>
-                适用于迁移已经持有的 CSV 元数据和 HTML
-                正文。填写文件所在的本机目录，可包含下三级子目录。
-              </li>
-              <li>
-                先预览并核对文章，再确认导入。已有订阅的更新方式保持不变。
-              </li>
-            </ol>
-            <p className="text-warning-700 text-sm">
-              仅导入所选目录中的文件；请在预览中核对文章范围和缺失正文。
+            <p className="text-default-500 text-sm">
+              选择本机包含 CSV 与 HTML 文件的目录，预览后确认导入。
             </p>
             <Input
-              label="已有文件所在目录"
+              label="文件所在目录"
               placeholder="D:\公众号采集\某公众号"
               value={directory}
               isDisabled={busy}
@@ -140,12 +131,9 @@ export default function LocalCollection({
             />
             {mpId && (
               <p className="text-default-500 text-sm">
-                只导入当前公众号：{name}。其他公众号的 CSV 行会跳过。
+                仅导入当前公众号「{name}」的数据。
               </p>
             )}
-            <p className="text-default-500 text-sm">
-              阅读、点赞、分享、评论、在看、收藏分别保存。源文件未提供的指标留空；分享不是收藏。“10万+”保留下限标记，数据文件时间不等于精确采集时间。
-            </p>
             {(preview.error || importer.error) && (
               <div role="alert" className="text-sm text-red-600">
                 <FailureNotice

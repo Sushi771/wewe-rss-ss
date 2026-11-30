@@ -67,7 +67,6 @@ function DateCalendarButton({
             <path d="M16 3v4M8 3v4M3 11h18" />
           </svg>
           <span>{value || label}</span>
-          <span>日历</span>
         </Button>
       </PopoverTrigger>
       <PopoverContent className="article-date-calendar max-h-[calc(100dvh-24px)] max-w-[calc(100vw-16px)] overflow-y-auto p-1">
@@ -108,19 +107,18 @@ export default function ArticleDateFilter({
   const today = articleDateShortcut('today').start;
   return (
     <details className="content-date-filter">
-      <summary className="cursor-pointer px-3 py-2 text-xs">
-        日期筛选 ·{' '}
+      <summary className="cursor-pointer py-1 text-xs">
+        日期 ·{' '}
         {value.start || value.end
           ? `${value.start || '不限'}${value.mode === 'range' ? ` 至 ${value.end || '不限'}` : ''}`
-          : '不限日期'}
+          : '不限'}
         {error && (
           <span role="alert" className="ml-2 text-red-600">
             {error}
           </span>
         )}
       </summary>
-      <div className="content-date-controls flex flex-wrap items-center gap-2 px-3 pb-2 text-xs">
-        <span>原文发布日期（上海时间）</span>
+      <div className="content-date-controls flex flex-wrap items-center gap-2 pb-2 pt-1 text-xs">
         <select
           aria-label="日期筛选方式"
           className="bg-background min-w-0 rounded border px-2 py-1 text-sm"
@@ -139,15 +137,15 @@ export default function ArticleDateFilter({
         >
           <option value="day">单日</option>
           <option value="range">起止日期</option>
-          <optgroup label="快捷日期（上海时间）">
+          <optgroup label="快捷日期">
             <option value="today">今天</option>
-            <option value="last7">近7天（含今天）</option>
-            <option value="month">本月（截至今天）</option>
+            <option value="last7">近 7 天</option>
+            <option value="month">本月</option>
           </optgroup>
         </select>
         <DateCalendarButton
           key={`start-${value.mode}`}
-          label={value.mode === 'day' ? '原文发布日期' : '开始日期'}
+          label={value.mode === 'day' ? '选择日期' : '开始日期'}
           value={value.start}
           defaultDate={value.end || today}
           error={error}

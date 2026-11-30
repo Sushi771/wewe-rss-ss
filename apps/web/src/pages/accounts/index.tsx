@@ -22,7 +22,6 @@ const AccountPage = () => {
   const [login, setLogin] = useState<LoginView>();
   const hasQr = login?.state === 'waiting' && Boolean(login.qrcode);
   const [error, setError] = useState('');
-  const [showLegacy, setShowLegacy] = useState(false);
   const active = useRef(false);
   const generation = useRef(0);
   const sessionId = useRef<string>();
@@ -30,16 +29,12 @@ const AccountPage = () => {
   const checkingRef = useRef(false);
   const mounted = useRef(true);
   const accounts = trpc.account.wechat2rssAccounts.useQuery(undefined, {
-    enabled: false,
+    enabled: true,
     retry: false,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
     refetchInterval: false,
   });
-  const legacy = trpc.account.list.useQuery(
-    {},
-    { enabled: showLegacy, retry: false, refetchOnWindowFocus: false },
-  );
   const start = trpc.account.wechat2rssLoginStart.useMutation({ retry: false });
   const poll = trpc.account.wechat2rssLoginPoll.useMutation({ retry: false });
   const close = trpc.account.wechat2rssLoginClose.useMutation({ retry: false });
@@ -208,10 +203,7 @@ const AccountPage = () => {
           </Button>
         </div>
       </div>
-      <p className="text-default-500 text-sm">
-        在此扫描二维码登录，微信扫码和官方确认由你完成。账号保存在 Wechat2RSS
-        实例中。
-      </p>
+      <p className="text-default-500 text-sm">点击“添加微信账号”扫码登录。</p>
       <section
         aria-label="Wechat2RSS 账号状态"
         className="space-y-3 rounded-lg border p-4"
@@ -219,8 +211,10 @@ const AccountPage = () => {
         <p role="status">
           {error ||
             (accounts.isError
-              ? '账号状态读取失败，请手动重试。'
-              : snapshot?.message || '尚未读取账号状态，请点击刷新账号状态。')}
+              ? '账号状态读取失败，请点击刷新重试。'
+              : accounts.isLoading
+                ? '正在读取账号状态…'
+                : snapshot?.message || '暂无已登录账号')}
         </p>
         {snapshot?.checkedAt && (
           <p className="text-default-500 text-xs">
@@ -247,25 +241,6 @@ const AccountPage = () => {
         ))}
       </section>
       <XhsSavedConnection />
-      <details
-        onToggle={(event) => setShowLegacy(event.currentTarget.open)}
-        className="rounded-lg border p-3"
-      >
-        <summary className="cursor-pointer text-sm">
-          旧本地账号记录（只读）
-        </summary>
-        <p className="text-default-500 mt-2 text-xs">
-          保留原有记录；这些记录不表示 Wechat2RSS 已登录。
-        </p>
-        {showLegacy && legacy.isFetching && <Spinner size="sm" />}
-        {showLegacy && legacy.isError && <p>旧记录读取失败。</p>}
-        {showLegacy &&
-          legacy.data?.items.map((account) => (
-            <p key={account.id} className="mt-2 text-sm">
-              {account.name || '旧账号'}
-            </p>
-          ))}
-      </details>
       <Modal
         isOpen={isOpen}
         classNames={{ base: hasQr ? 'wechat-qr-dialog' : '' }}
@@ -275,9 +250,7 @@ const AccountPage = () => {
         onClose={dismiss}
       >
         <ModalContent>
-          <ModalHeader>
-            {hasQr ? '微信扫码登录' : '登录 Wechat2RSS 微信账号'}
-          </ModalHeader>
+          <ModalHeader>{hasQr ? '微信扫码登录' : '登录微信账号'}</ModalHeader>
           <ModalBody
             className={hasQr ? 'wechat-qr-body' : undefined}
             tabIndex={0}
@@ -297,14 +270,12 @@ const AccountPage = () => {
                 />
                 <div className="wechat-qr-instructions">
                   <p role="status">{login?.message}</p>
-                  <p className="text-default-500 text-xs">
-                    请用微信扫描完整二维码。关闭窗口会停止检查登录状态。
-                  </p>
+                  <p className="text-default-500 text-xs">请用微信扫码登录。</p>
                   <p className="wechat-qr-short-hint text-xs">
-                    窗口较矮；若扫码困难，请增大窗口或降低浏览器缩放。
+                    若扫码困难，请放大窗口或降低缩放比例。
                   </p>
                   <p className="wechat-qr-too-small text-sm" role="status">
-                    窗口高度不足，无法完整显示二维码。请增大窗口或降低浏览器缩放后扫码。
+                    窗口高度不足，请增大窗口后扫码。
                   </p>
                 </div>
               </div>
@@ -312,9 +283,7 @@ const AccountPage = () => {
               <p role="status">{login?.message}</p>
             )}
             {login?.state === 'waiting' && !hasQr && (
-              <p className="text-default-500 text-xs">
-                二维码最多等待三分钟。关闭窗口会停止检查登录状态。
-              </p>
+              <p className="text-default-500 text-xs">二维码有效期 3 分钟。</p>
             )}
           </ModalBody>
           {!hasQr && (

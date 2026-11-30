@@ -96,59 +96,58 @@ export function previewBatchText(text: string) {
   };
 }
 export const batchStateLabels: Record<SubscriptionBatch['state'], string> = {
-  queued: '等待处理',
-  running: '正在处理',
-  paused: '已暂停，等待处理',
+  queued: '排队中',
+  running: '处理中',
+  paused: '已暂停',
   cancelled: '已取消',
-  completed: '处理结束',
+  completed: '已完成',
 };
 export const batchItemLabels: Record<BatchItem['state'], string> = {
-  queued: '等待处理',
-  needs_context: '需要重新粘贴链接',
-  resolving: '识别博主中',
-  unknown: '结果未确认，请核对',
-  subscribed: '订阅成功',
-  duplicate: '重复博主，已跳过',
-  failed: '未完成',
+  queued: '排队中',
+  needs_context: '需重新粘贴链接',
+  resolving: '识别中',
+  unknown: '状态待确认',
+  subscribed: '已订阅',
+  duplicate: '已存在',
+  failed: '失败',
 };
 export function batchCodeMessage(code?: string): string {
   switch (code) {
     case 'XHS_URL_INVALID':
-      return '链接未通过官方格式校验，请核对原始分享内容。';
+      return '链接格式无效，请检查后重试。';
     case 'XHS_BATCH_INPUT_INVALID':
-      return '请核对分享内容及链接数量限制。';
+      return '输入内容或数量不符合要求。';
     case 'XHS_GROUP_INVALID':
-      return '订阅文件夹不可用，请核对本地分组。';
+      return '所选文件夹不可用。';
     case 'XHS_TASK_RECEIPT_UNCERTAIN':
-      return '该项结果未确认，不会重新派发。';
+      return '结果未确认，请刷新查看。';
     case 'XHS_TASK_CONFLICT':
-      return '存在尚未核对的任务，请先核对后继续。';
+      return '当前有任务正在执行，请稍后再试。';
     case 'XHS_TASK_CANCELLED':
-      return '该项已随批次取消，没有继续派发。';
+      return '已取消。';
     case 'XHS_TASK_STATE_CHANGED':
-      return '回执状态已变化，请重新读取。';
+      return '状态已更新，请刷新查看。';
     case 'XHS_TASK_NOT_RESUMABLE':
-      return '该批次当前不能继续，请重新读取回执。';
+      return '当前批次暂不可继续。';
     case 'XHS_TASK_NOT_FOUND':
-      return '未找到该本地批次，请核对批次编号。';
+      return '未找到对应记录。';
     case 'XHS_RESOLUTION_BLOCKED':
-      return '作者识别已暂停，请先核对来源状态。';
+      return '博主识别暂停，请检查账号状态。';
     case 'XHS_REQUEST_BUDGET_REQUIRED':
-      return '请先设置来源总额度。';
     case 'XHS_REQUEST_BUDGET_EXHAUSTED':
-      return '来源总额度已用完，请调整已有额度后继续。';
+      return '请求次数已达上限，请稍后再试。';
     case 'XHS_REQUEST_RATE_PAUSED':
-      return '正在等待允许的请求间隔，请稍后明确继续。';
+      return '请求过于频繁，请稍后继续。';
     case 'XHS_SESSION_REQUIRED':
     case 'XHS_SESSION_CHANGED':
-      return '本机来源连接需重新核对。';
+      return '请先在账号管理中检查小红书登录状态。';
     case 'XHS_ACCESS_CONTEXT_EXPIRED':
     case 'XHS_ACCESS_CONTEXT_UNAVAILABLE':
-      return '请重新粘贴原始分享内容后继续。';
+      return '请重新粘贴原链接后继续。';
     default:
       return code?.startsWith('XHS_SOURCE_')
-        ? '来源已暂停，请先核对连接与风险状态。'
-        : '该项未完成，请核对原始内容和本地回执。';
+        ? '小红书访问受限，请检查账号状态。'
+        : '订阅失败，请检查链接后重试。';
   }
 }
 export function validBatch(value: SubscriptionBatch): boolean {

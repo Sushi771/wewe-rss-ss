@@ -3,7 +3,6 @@ import { Button, Checkbox, Input } from '@nextui-org/react';
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { getAuthCode } from '@web/utils/auth';
 import { serverOriginUrl } from '@web/utils/env';
-import { toast } from 'sonner';
 
 type Settings = { directory: string; askEveryTime: boolean };
 type Capability = {
@@ -48,9 +47,7 @@ export default function XiaohongshuDownload() {
       );
       const result = await response.json().catch(() => null);
       if (!response.ok || !result)
-        throw new Error(
-          result?.message || '本地操作失败，请检查服务和登录状态。',
-        );
+        throw new Error(result?.message || '操作失败，请稍后重试。');
       return result;
     },
     [],
@@ -69,7 +66,7 @@ export default function XiaohongshuDownload() {
       .catch((cause) => {
         if (!controller.signal.aborted)
           setError(
-            cause instanceof Error ? cause.message : '无法读取本地能力与设置。',
+            cause instanceof Error ? cause.message : '无法读取下载设置。',
           );
       })
       .finally(() => {
@@ -93,8 +90,6 @@ export default function XiaohongshuDownload() {
       await action(controller.signal);
     } catch (cause) {
       if (!controller.signal.aborted)
-        toast.error('小红书操作未完成，请先核对已保存内容和详情。');
-      if (!controller.signal.aborted)
         setError(cause instanceof Error ? cause.message : '操作失败。');
     } finally {
       request.current = null;
@@ -105,7 +100,7 @@ export default function XiaohongshuDownload() {
   const choose = async (signal: AbortSignal) => {
     const result = await api('/directory', {}, signal);
     if (result.cancelled) {
-      setNotice('已取消选择目录，未开始保存。');
+      setNotice('已取消选择目录。');
       return null;
     }
     setSettings({
@@ -151,18 +146,14 @@ export default function XiaohongshuDownload() {
     <div className="min-w-0">
       <div className="min-w-0">
         <h2 className="text-lg font-semibold">小红书单篇下载</h2>
-        <div
-          className="bg-default-50 mt-5 rounded-xl p-4 text-sm"
-          role="status"
-        >
-          {capability
-            ? capability.available
-              ? '可以下载'
-              : '暂不可下载'
-            : initialLoading
-              ? '正在读取设置…'
-              : '设置读取失败，请重新读取。'}
-        </div>
+        {!initialLoading && (!capability || !capability.available) && (
+          <div
+            className="bg-default-50 mt-4 rounded-xl p-3 text-sm"
+            role="status"
+          >
+            {capability ? '暂不可下载' : '设置读取失败，请重新读取。'}
+          </div>
+        )}
         <form onSubmit={download} className="mt-5 space-y-4" aria-busy={busy}>
           <Input
             label="笔记链接"
@@ -181,28 +172,66 @@ export default function XiaohongshuDownload() {
             isRequired
             autoComplete="off"
           />
-          <div className="border-divider rounded-lg border p-3">
-            <p className="mb-2 text-sm font-medium">保存路径</p>
-            <p className="text-default-600 break-all text-sm">
-              {settings?.directory ||
-                (initialLoading
-                  ? '正在读取本地保存设置。'
-                  : '本地保存设置未能读取，请重新读取。')}
-            </p>
-            <Button
-              className="mt-3"
-              size="sm"
-              type="button"
-              isDisabled={busy || !settings}
-              onPress={() =>
-                void operate(async (signal) => {
-                  await choose(signal);
-                })
-              }
-            >
-              选择保存路径
-            </Button>
-            <div className="mt-4">
+          <div className="border-divider rounded-lg border px-3 py-2">
+            <div className="flex flex-col items-start gap-3 sm:flex-row sm:items-center">
+              <div className="min-w-0 flex-1">
+                <p className="text-default-500 text-xs">保存到</p>
+                <p className="text-default-600 break-all text-sm">
+                  {settings?.directory ||
+                    (initialLoading
+                      ? '正在读取保存设置…'
+                      : '保存设置读取失败，请重新读取。')}
+                </p>
+              </div>
+              <Button
+                className="shrink-0"
+                size="sm"
+                type="button"
+                isDisabled={busy || !settings}
+                onPress={() =>
+                  void operate(async (signal) => {
+                    await choose(signal);
+                  })
+                }
+              >
+                更改
+              </Button>
+            </div>
+            {(!settings || !capability) && !initialLoading && (
+              <Button
+                className="mt-3"
+                size="sm"
+                type="button"
+                isDisabled={busy || initialLoading}
+                onPress={() =>
+                  void operate(async (signal) => {
+                    const [preferences, available] = await Promise.all([
+                      api('/settings', undefined, signal),
+                      api('/xiaohongshu/single', undefined, signal),
+                    ]);
+                    setSettings(preferences);
+                    setCapability(available);
+                  })
+                }
+              >
+                重新读取下载设置
+              </Button>
+            )}
+          </div>
+          <Button
+            className="w-full sm:w-auto"
+            color="primary"
+            type="submit"
+            isLoading={busy}
+            isDisabled={
+              busy || !settings || !url.trim() || !capability?.available
+            }
+          >
+            {capability?.videoAvailable ? '保存正文和媒体' : '保存正文和图片'}
+          </Button>
+          <details className="text-default-500 text-sm">
+            <summary className="cursor-pointer">下载设置</summary>
+            <div className="pt-2">
               <Checkbox
                 isSelected={settings?.askEveryTime || false}
                 isDisabled={busy || !settings}
@@ -218,36 +247,7 @@ export default function XiaohongshuDownload() {
                 每次下载询问路径
               </Checkbox>
             </div>
-          </div>
-          <Button
-            className="w-full sm:w-auto"
-            color="primary"
-            type="submit"
-            isLoading={busy}
-            isDisabled={
-              busy || !settings || !url.trim() || !capability?.available
-            }
-          >
-            {capability?.videoAvailable ? '保存正文和媒体' : '保存正文和图片'}
-          </Button>
-          {(!settings || !capability) && !initialLoading && (
-            <Button
-              type="button"
-              isDisabled={busy || initialLoading}
-              onPress={() =>
-                void operate(async (signal) => {
-                  const [preferences, available] = await Promise.all([
-                    api('/settings', undefined, signal),
-                    api('/xiaohongshu/single', undefined, signal),
-                  ]);
-                  setSettings(preferences);
-                  setCapability(available);
-                })
-              }
-            >
-              重新读取下载设置
-            </Button>
-          )}
+          </details>
         </form>
         <div className="mt-6" aria-live="polite">
           {busy && (
@@ -265,18 +265,13 @@ export default function XiaohongshuDownload() {
               role="alert"
               className="bg-danger-50 text-danger rounded-xl p-4 text-sm"
             >
-              操作未完成，请检查下载状态。
               <FailureNotice error={error} />
             </div>
           )}
           {saved && (
             <div className="border-success-200 bg-success-50 rounded-lg border p-3">
               <p role="status" className="font-medium">
-                {saved.alreadySaved
-                  ? '已保存，保留现有笔记'
-                  : saved.videoCount
-                    ? '正文和图片、视频已保存到本机'
-                    : '正文和图片已保存到本地'}
+                {saved.alreadySaved ? '已保存（本地已有记录）' : '已保存到本机'}
               </p>
               <p className="text-default-600 mt-2 break-all text-sm">
                 {saved.markdownPath}

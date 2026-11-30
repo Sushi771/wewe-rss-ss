@@ -23,10 +23,13 @@ test('export presents scope and remembered directory before confirmation', () =>
     '保存到 Obsidian 目录',
     'saveSettings?.directory',
     '开始导出',
-    'handleLocalSave(false, exportScope, saveSettings?.directory',
   ])
     assert.ok(modal.includes(item), item);
-  assert.match(page, /useState<'obsidian' \| 'zip'>\('obsidian'\)/);
+  assert.match(
+    modal,
+    /handleLocalSave\(\s*false,\s*exportScope,\s*saveSettings\?\.directory/s,
+  );
+  assert.match(page, /useState<'obsidian' \| 'zip'>\(\s*'obsidian',?\s*\)/s);
   assert.match(modal, /onPress=\{\(\) => setExportOpen\(false\)\}/);
 });
 test('filter keeps native keyboard details and compact wrapping controls', () => {
@@ -39,7 +42,7 @@ test('filter keeps native keyboard details and compact wrapping controls', () =>
   assert.match(css, /\.xhs-condition-row input\s*\{[^}]*flex: 0 1 96px/s);
 });
 test('time and metric sorting uses table headers and preserves selection', () => {
-  assert.match(page, /aria-sort=\{metricOrder \|\| !timeOrder/);
+  assert.match(page, /aria-sort=\{\s*metricOrder \|\| !timeOrder/s);
   assert.match(page, /nextTimeOrder\(timeOrder, !!metricOrder\)/);
   assert.doesNotMatch(page, /ContentSortControls/);
   const i = page.indexOf('nextTimeOrder(timeOrder, !!metricOrder)');

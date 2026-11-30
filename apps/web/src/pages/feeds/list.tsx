@@ -6,6 +6,7 @@ import {
 import { READING_CACHE_TIME } from '@web/utils/reading-query-cache';
 import {
   FC,
+  ReactNode,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -36,6 +37,8 @@ interface ArticleListProps {
   onSelectionChange: (selectedIds: Set<string>) => void;
   isSelectionDisabled?: boolean;
   collectionChannels?: Record<string, string>;
+  dateFilter?: ReactNode;
+  resetFilter?: ReactNode;
 }
 
 function metricDisplay(raw: string | null, key: 'read' | 'like' | 'favorite') {
@@ -59,6 +62,8 @@ const ArticleList: FC<ArticleListProps> = ({
   onSelectionChange,
   isSelectionDisabled = false,
   collectionChannels = {},
+  dateFilter,
+  resetFilter,
 }) => {
   const { id } = useParams();
 
@@ -268,49 +273,52 @@ const ArticleList: FC<ArticleListProps> = ({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {search.trim() && (
-        <div className="shrink-0 border-b px-3 py-2 text-xs" role="status">
-          本地字面搜索：标题、公众号及已整理的缓存正文；不联网取文。
-          {searchStatus.data ? (
-            <>
-              全库 {searchStatus.data.total} 篇，未缓存正文{' '}
-              {searchStatus.data.uncached} 篇，待整理{' '}
-              {searchStatus.data.pending} 篇。
-              {searchStatus.data.pending > 0 && '结果尚未覆盖全部缓存正文。'}
-            </>
-          ) : (
-            '正文覆盖范围读取中。'
-          )}
-          {searchStatus.error && (
-            <span role="alert">
-              覆盖范围读取失败：{searchStatus.error.message}
-            </span>
-          )}
-          {preparingSearch ? (
-            <Button
-              size="sm"
-              onPress={() => {
-                searchActive.current = false;
-                setSearchPaused(true);
-              }}
-            >
-              停止整理
-            </Button>
-          ) : (
-            <Button
-              size="sm"
-              onPress={() => {
-                setSearchPaused(false);
-                void buildSearch();
-              }}
-            >
-              整理本地正文搜索
-            </Button>
-          )}
-        </div>
-      )}
+      {search.trim() &&
+        (preparingSearch ||
+          (searchStatus.data?.pending ?? 0) > 0 ||
+          searchStatus.error) && (
+          <div
+            className="flex shrink-0 flex-wrap items-center gap-2 border-b px-3 py-1.5 text-xs text-neutral-500"
+            role="status"
+          >
+            {searchStatus.error ? (
+              <span role="alert">正文索引状态读取失败</span>
+            ) : (
+              <span>
+                正在建立正文搜索索引（剩余 {searchStatus.data?.pending ?? 0}{' '}
+                篇）…
+              </span>
+            )}
+            {preparingSearch ? (
+              <Button
+                size="sm"
+                variant="light"
+                onPress={() => {
+                  searchActive.current = false;
+                  setSearchPaused(true);
+                }}
+              >
+                暂停
+              </Button>
+            ) : (
+              (searchStatus.data?.pending ?? 0) > 0 && (
+                <Button
+                  size="sm"
+                  variant="light"
+                  onPress={() => {
+                    setSearchPaused(false);
+                    void buildSearch();
+                  }}
+                >
+                  继续索引
+                </Button>
+              )
+            )}
+          </div>
+        )}
 
-      {
+      <div className="feed-filter-bar flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-neutral-200 px-3 py-1.5 dark:border-neutral-700">
+        {dateFilter}
         <ContentSortControls
           sort={sort}
           onSortChange={(next) => {
@@ -331,20 +339,13 @@ const ArticleList: FC<ArticleListProps> = ({
               ? [{ value: 'likeCount', label: '点赞量从高到低' }]
               : []),
           ]}
-        >
-          {!hasWechat2Rss && (readSortingAvailable || likeSortingAvailable) && (
-            <span>带“+”为下限。收藏仅显示源数据，不以分享或在看代替。</span>
-          )}
-        </ContentSortControls>
-      }
-      <p className="px-3 py-1 text-xs text-neutral-500">
-        全选仅勾选已加载的 {items.length} 篇；新增行需另行勾选。
-      </p>
+        />
+        {resetFilter}
+      </div>
 
       {isError && (
         <div role="alert" className="px-3 py-2 text-sm text-red-600">
-          文章列表读取失败，请重试。
-          {items.length ? '下方为此前已读取的存量。' : ''}
+          文章加载失败，请重试。
           <Button size="sm" variant="light" onPress={() => refetch()}>
             重试
           </Button>
@@ -419,7 +420,7 @@ const ArticleList: FC<ArticleListProps> = ({
                 {item.title}
                 {!wechatOriginalUrl(item.sourceUrl) && (
                   <span className="ml-2 text-xs font-normal text-neutral-500">
-                    原文链接未保存或不可用
+                    无原文链接
                   </span>
                 )}
                 {item.searchSnippet && (
@@ -441,40 +442,26 @@ const ArticleList: FC<ArticleListProps> = ({
                   <span className={item.bodyCached ? 'sr-only' : undefined}>
                     {articleBodyState(item.bodyCached).current}
                   </span>
-                  {!item.bodyCached && (
+                  {!item.bodyCached && item.bodyRetry.allowed && (
                     <Button
                       size="sm"
                       variant="light"
                       aria-label={`重试正文：${item.title}`}
-                      title={
-                        item.bodyRetry.allowed
-                          ? '仅请求本篇官方原文，不操作微信窗口；保留已有正文。'
-                          : item.bodyRetry.reason
-                      }
-                      isDisabled={
-                        !item.bodyRetry.allowed || bodyRetry.isLoading
-                      }
+                      title="重新获取正文"
+                      isDisabled={bodyRetry.isLoading}
                       isLoading={
                         bodyRetry.isLoading && bodyRetry.variables === item.id
                       }
                       onPress={() => retryBody(item.id, item.title)}
                     >
-                      重试正文
+                      重试
                     </Button>
                   )}
                 </div>
-                {!item.bodyCached && !item.bodyRetry.allowed && (
-                  <span className="text-left text-xs md:text-right">
-                    正文暂不可重试
-                  </span>
-                )}
                 {item.metrics &&
                   (collectionChannels[item.mpId] ||
                     item.feed?.collectionChannel) !== 'wechat2rss' && (
-                    <span
-                      className="whitespace-normal break-words text-xs md:whitespace-nowrap"
-                      title="指标来自采集源数据，可能不是实时值；未获取不代表 0"
-                    >
+                    <span className="whitespace-normal break-words text-xs md:whitespace-nowrap">
                       阅读 {metricDisplay(item.metrics, 'read')} · 点赞{' '}
                       {metricDisplay(item.metrics, 'like')} · 收藏{' '}
                       {metricDisplay(item.metrics, 'favorite')}
@@ -485,13 +472,10 @@ const ArticleList: FC<ArticleListProps> = ({
                     {item.feed?.mpName || '未知'}
                   </span>
                   <span className="opacity-30">|</span>
-                  <span
-                    className="shrink-0"
-                    title="库内记录的发布时间；存量日期需与原文核对"
-                  >
+                  <span className="shrink-0">
                     {item.publishTime > 0
                       ? formatShanghaiPublicationTime(item.publishTime)
-                      : '发布时间未知'}
+                      : '时间未知'}
                   </span>
                 </div>
               </div>

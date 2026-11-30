@@ -134,7 +134,7 @@ export default function ManagementFolders({
       } catch (cause) {
         if (!editing) throw cause;
         throw new Error(
-          `“${trimmed}”未确认保存，已恢复上次确认的名称；请刷新核对后重试。${cause instanceof Error ? cause.message : ''}`,
+          `重命名失败，请重试。${cause instanceof Error ? cause.message : ''}`,
         );
       } finally {
         setPendingRename(undefined);
@@ -326,7 +326,7 @@ export default function ManagementFolders({
       )}
       {saving && (
         <p role="status" className="text-xs text-neutral-500">
-          正在保存分类，请等待确认；仍可浏览订阅。
+          保存中…
         </p>
       )}
       {addingTo && members && (
@@ -343,10 +343,7 @@ export default function ManagementFolders({
       )}
       {error && (
         <div role="alert" className="break-words text-xs text-red-600">
-          <FailureNotice
-            error={error}
-            fallback="保存未确认，请重新读取列表后核对；已有分类保留。"
-          />
+          <FailureNotice error={error} fallback="保存失败，请刷新后重试。" />
         </div>
       )}
       <Modal
@@ -370,7 +367,7 @@ export default function ManagementFolders({
               <div role="alert">
                 <FailureNotice
                   error={error}
-                  fallback="保存未确认，请重新读取列表后核对；已有分类保留。"
+                  fallback="保存失败，请刷新后重试。"
                 />
               </div>
             )}

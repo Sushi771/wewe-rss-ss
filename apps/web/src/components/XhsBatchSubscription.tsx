@@ -118,7 +118,7 @@ export default function XhsBatchSubscription({
           timer = setTimeout(() => void read(), 2000);
       } catch {
         if (!stopped && alive.current && generation.current === version)
-          setError('本地回执暂时无法读取，请点击重新读取；不会重新提交。');
+          setError('进度暂时无法读取，请点击刷新。');
       }
     };
     void read();
@@ -173,8 +173,8 @@ export default function XhsBatchSubscription({
       if (alive.current && openRef.current && generation.current === version)
         setError(
           kind === 'start'
-            ? '提交回执未确认。请保留原输入，使用同一提交编号核对，勿新建重复批次。'
-            : '操作回执未确认，请先重新读取本地回执；不会自动重试。',
+            ? '提交失败，请重试。'
+            : '操作失败，请刷新进度后重试。',
         );
     } finally {
       operation.current = false;
@@ -216,8 +216,8 @@ export default function XhsBatchSubscription({
       <ModalContent>
         <ModalHeader>批量订阅小红书博主</ModalHeader>
         <ModalBody>
-          <p ref={intro} className="text-sm">
-            每行粘贴链接，或直接粘贴整段分享文案。按博主去重后依次订阅；不会自动采集笔记或评论。
+          <p ref={intro} className="text-sm text-neutral-500">
+            每行粘贴链接或分享文案，自动按博主去重订阅。
           </p>
           <label className="grid gap-2 text-sm">
             {batch ? '继续处理所需的原始分享内容' : '链接或分享文案'}
@@ -231,14 +231,15 @@ export default function XhsBatchSubscription({
               placeholder="粘贴一条或多条小红书链接、分享文案…"
             />
           </label>
-          <p role="status" className="text-xs">
-            初步识别 {preview.detected} 条链接，完全相同重复{' '}
-            {preview.duplicates} 条，官方候选 {preview.official}{' '}
-            条。按博主去重以处理回执为准。
-          </p>
+          {text.trim() && (
+            <p role="status" className="text-xs text-neutral-500">
+              识别到 {preview.official} 条有效链接
+              {preview.duplicates ? `（去重 ${preview.duplicates} 条）` : ''}
+            </p>
+          )}
           {(preview.detected > 100 || text.length > 65536) && (
-            <p role="alert">
-              一次最多接受 100 条候选链接，分享文本最多 65536 字符，请减少输入。
+            <p role="alert" className="text-xs text-red-600">
+              单次最多提交 100 条链接，请减少输入。
             </p>
           )}
           {!batch && (
@@ -262,40 +263,34 @@ export default function XhsBatchSubscription({
           )}
           {budget}
           {pendingId && !batch && (
-            <p role="status" className="text-sm">
-              上次提交结果尚未确认。重新粘贴原始内容后核对回执，会复用原提交编号。
+            <p role="status" className="text-sm text-neutral-500">
+              上次提交尚未确认，请点击下方按钮重试。
             </p>
           )}
           {batch && (
-            <section aria-label="批量订阅回执" className="grid gap-2 text-sm">
+            <section aria-label="批量订阅进度" className="grid gap-2 text-sm">
               {batch.state === 'cancelled' && settling && (
-                <p role="status">
-                  取消已记录，正在等待当前项回执；暂不开始新批次。
-                </p>
+                <p role="status">正在取消当前批次…</p>
               )}
               <p role="status">
                 {batchStateLabels[batch.state]} · 成功{' '}
                 {batch.items.filter((i) => i.state === 'subscribed').length} ·
-                重复博主{' '}
-                {batch.items.filter((i) => i.state === 'duplicate').length} ·
-                未完成{' '}
+                重复 {batch.items.filter((i) => i.state === 'duplicate').length}{' '}
+                · 未完成{' '}
                 {
                   batch.items.filter(
                     (i) => !['subscribed', 'duplicate'].includes(i.state),
                   ).length
                 }
               </p>
-              <p className="break-all text-xs text-neutral-500">
-                批次编号：{batch.batchId}
-              </p>
               {batch.state === 'paused' && (
-                <p role="status">
-                  已暂停。请核对额度、请求间隔与来源状态，确认后再明确继续。
+                <p role="status" className="text-xs text-neutral-500">
+                  已暂停，请检查账号状态后继续。
                 </p>
               )}
               {unknown && (
-                <p role="alert">
-                  有已派发但结果未确认的项，暂不允许再次派发，请先核对回执。
+                <p role="alert" className="text-xs text-red-600">
+                  部分项目结果未确认，请稍后刷新查看。
                 </p>
               )}
               <ol className="space-y-2" aria-label="逐项订阅结果">
@@ -316,9 +311,6 @@ export default function XhsBatchSubscription({
                   </li>
                 ))}
               </ol>
-              <p className="text-xs text-neutral-500">
-                恢复时需重新粘贴原始链接；成功和重复项不会重做。关闭窗口只停止查看，取消需要明确点击。
-              </p>
             </section>
           )}
           {error && (
@@ -337,7 +329,7 @@ export default function XhsBatchSubscription({
               isDisabled={busy}
               onPress={() => setReadVersion((v) => v + 1)}
             >
-              重新读取回执
+              刷新进度
             </Button>
           )}
           {batch && ['queued', 'running', 'paused'].includes(batch.state) && (
@@ -346,7 +338,7 @@ export default function XhsBatchSubscription({
               isDisabled={busy}
               onPress={() => void perform('cancel')}
             >
-              取消批次
+              取消
             </Button>
           )}
           {canResume && (
@@ -360,7 +352,7 @@ export default function XhsBatchSubscription({
               }
               onPress={() => void perform('resume')}
             >
-              继续未完成项
+              继续订阅
             </Button>
           )}
           {!batch && (
@@ -375,7 +367,7 @@ export default function XhsBatchSubscription({
               }
               onPress={() => void perform('start')}
             >
-              {busy ? '正在提交…' : pendingId ? '核对提交回执' : '开始批量订阅'}
+              {busy ? '正在提交…' : pendingId ? '重试' : '开始批量订阅'}
             </Button>
           )}
           {batch &&
@@ -383,7 +375,7 @@ export default function XhsBatchSubscription({
             !unknown &&
             !settling && (
               <Button variant="light" isDisabled={busy} onPress={fresh}>
-                开始新批次
+                继续添加
               </Button>
             )}
         </ModalFooter>

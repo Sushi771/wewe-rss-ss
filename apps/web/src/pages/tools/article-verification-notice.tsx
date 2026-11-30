@@ -53,19 +53,15 @@ export default function ArticleVerificationNotice({
           </a>
           <p className="text-default-600 mt-3">
             {operation === 'subscription'
-              ? '这是本次响应返回的微信官方验证页，请亲自完成验证。地址仅短期保留；浏览器验证成功不代表公众号目录或订阅已恢复，本次不会自动重试。'
-              : '这是本次响应返回的微信官方验证页，请亲自完成验证。地址仅短期保留；浏览器验证成功不代表后台下载已恢复，本工具不会自动重试。'}
+              ? '请先完成微信官方验证，完成后请回到本页重新操作。'
+              : '请先完成微信官方验证，完成后请回到本页重新下载。'}
           </p>
         </>
       ) : (
         <p className="text-default-600 mt-2">
-          {current.reason === 'sensitive-location'
-            ? '本次验证地址包含可能敏感的凭据参数，暂未交给浏览器；需确认可安全打开后处理。'
-            : current.reason === 'expired'
-              ? '本次验证地址已过期，已移除；没有自动重试下载。'
-              : current.reason === 'unsafe-location'
-                ? '本次返回的地址未通过官方地址安全检查，未提供链接；没有跳转到主页替代。'
-                : '未取得本次官方验证地址，无法提供链接；没有跳转到主页替代，也未重试请求。'}
+          {current.reason === 'expired'
+            ? '验证链接已过期，请重新操作。'
+            : '暂未获取到有效的官方验证链接，请稍后重试。'}
         </p>
       )}
     </div>

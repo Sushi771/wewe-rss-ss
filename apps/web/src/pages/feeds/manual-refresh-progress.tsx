@@ -84,14 +84,14 @@ export default function ManualRefreshProgress({
   }, [batchId, batchState, fullySuccessful]);
   if (
     !batch ||
-    (!['queued', 'running', 'paused'].includes(batch.state) && !batch.coverage)
+    (!['queued', 'running', 'paused'].includes(batch.state) &&
+      (!batch.coverage || (fullySuccessful && recentSuccess !== batch.batchId)))
   )
     return null;
   const accepted = batch.items.filter((item) => item.accepted).length;
   const synced = batch.items.filter(
     (item) => item.state === 'succeeded',
   ).length;
-  const queued = batch.items.filter((item) => item.state === 'queued').length;
   const failed = batch.items.filter((item) =>
     ['blocked', 'failed'].includes(item.state),
   );
@@ -110,7 +110,7 @@ export default function ManualRefreshProgress({
       });
       await onChange();
     } catch {
-      setError('状态读取失败，请重新读取。');
+      setError('状态刷新失败，请重试。');
     } finally {
       busy.current = false;
       setActing(false);
@@ -118,33 +118,17 @@ export default function ManualRefreshProgress({
   };
   const status = batch.coverage
     ? fullySuccessful
-      ? '已全部更新'
+      ? '更新完成'
       : batch.coverage.anomalies
-        ? '需核对'
+        ? '部分失败'
         : batch.coverage.pending
-          ? '等待完成'
+          ? '更新中'
           : batch.coverage.legitimateSkipped || batch.coverage.excluded
-            ? '部分订阅已跳过'
-            : '需核对'
+            ? '部分已跳过'
+            : '更新结束'
     : batch.state === 'paused'
       ? '已暂停'
       : '更新中';
-  const finished =
-    Number.isSafeInteger(batch.updatedAt) &&
-    batch.updatedAt! > 0 &&
-    batch.updatedAt! <= Date.now() + 300000
-      ? new Date(batch.updatedAt!)
-      : undefined;
-  const lastSuccess = finished
-    ? `上次更新成功 ${new Intl.DateTimeFormat('zh-CN', {
-        timeZone: 'Asia/Shanghai',
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false,
-      }).format(finished)}`
-    : '上次更新成功';
   // Polling may change the batch state. Only a new batch gets its default;
   // the user's choice for this batch must survive running/paused/completed.
   const detailsOpen =
@@ -157,26 +141,20 @@ export default function ManualRefreshProgress({
       compact={fullySuccessful}
       value={batch.coverage ? batch.coverage.completed : accepted}
       total={batch.items.length}
-      progressLabel="已开始更新的订阅数量"
+      progressLabel="更新进度"
       label={
         batch.coverage
-          ? `已完成 ${batch.coverage.completed}/${batch.coverage.expected} · ${status}`
-          : `共 ${batch.items.length} 个 · 排队 ${queued} · 已开始 ${accepted} · 内容已同步 ${synced} · ${status}`
+          ? `更新进度 ${batch.coverage.completed}/${batch.coverage.expected} · ${status}`
+          : `更新进度 ${synced}/${batch.items.length} · ${status}`
       }
       open={detailsOpen}
       onOpenChange={(open) => setDisclosure({ batchId: batch.batchId, open })}
       summary={
-        fullySuccessful
-          ? recentSuccess === batch.batchId
-            ? '本轮全部更新完成。'
-            : lastSuccess
-          : detailsOpen
-            ? '收起逐号进度'
-            : '查看逐号进度'
+        fullySuccessful ? '全部更新完成' : detailsOpen ? '收起进度' : '查看进度'
       }
       notice={
         !fullySuccessful && batch.coverage && batch.coverage.anomalies > 0 ? (
-          <p role="alert">部分更新需要处理，请查看详情。</p>
+          <p role="alert">部分公众号更新失败，请查看详情。</p>
         ) : null
       }
       actions={
@@ -189,7 +167,7 @@ export default function ManualRefreshProgress({
               isDisabled={acting}
               onPress={() => void act('stop')}
             >
-              停止剩余更新
+              停止更新
             </Button>
           )}
           {canResume && (
@@ -199,7 +177,7 @@ export default function ManualRefreshProgress({
               isDisabled={acting}
               onPress={() => void act('resume')}
             >
-              继续处理
+              继续更新
             </Button>
           )}
           {error && <p role="alert">{error}</p>}
@@ -209,8 +187,13 @@ export default function ManualRefreshProgress({
       {' '}
       {batch.coverage && (
         <p>
-          {`本轮应更新 ${batch.coverage.expected} · 本轮已提交 ${batch.coverage.submitted} · 已完成 ${batch.coverage.completed} · 已跳过 ${batch.coverage.legitimateSkipped} · 待完成 ${batch.coverage.pending} · 异常 ${batch.coverage.anomalies}。`}
-          {fullySuccessful ? '本轮全部更新完成。' : '本轮尚未全部更新完成。'}
+          已完成 {batch.coverage.completed}/{batch.coverage.expected}
+          {batch.coverage.legitimateSkipped
+            ? ` · 跳过 ${batch.coverage.legitimateSkipped}`
+            : ''}
+          {batch.coverage.anomalies
+            ? ` · 异常 ${batch.coverage.anomalies}`
+            : ''}
         </p>
       )}
       <ul>
@@ -220,16 +203,16 @@ export default function ManualRefreshProgress({
               `第 ${item.index + 1} 个公众号`}
             ：
             {item.state === 'queued'
-              ? '排队，尚未发送'
+              ? '排队中'
               : item.state === 'submitting'
-                ? '正在开始，结果待确认'
+                ? '更新中'
                 : item.state === 'cancelled'
-                  ? '已取消，未发送'
+                  ? '已取消'
                   : item.state === 'succeeded'
-                    ? '内容已同步'
+                    ? '已完成'
                     : item.state === 'waiting'
-                      ? '等待内容同步'
-                      : '检查未完成'}
+                      ? '同步中'
+                      : '未完成'}
           </li>
         ))}
       </ul>

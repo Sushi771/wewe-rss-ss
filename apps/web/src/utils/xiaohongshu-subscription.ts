@@ -59,44 +59,35 @@ export function canAdoptRecoveredTask(input: {
 }
 
 export function taskNextStep(task: SubscriptionTask) {
-  if (task.state === 'completed' && task.code)
-    return '采集回执存在限制或未确认，请检查任务状态。';
+  if (task.state === 'completed' && task.code) return '部分内容未完成。';
   if (task.collectionStage === 'listing' && task.state === 'completed')
-    return '已发现笔记，但正文与媒体尚未确认完成，请检查任务状态。';
-  if (task.code === 'XHS_VIDEO_CACHE_UNAVAILABLE')
-    return '部分视频暂未采集，已完成的内容已保留。';
+    return '目录已更新，部分正文或媒体待补齐。';
+  if (task.code === 'XHS_VIDEO_CACHE_UNAVAILABLE') return '部分视频暂未下载。';
   if (task.code === 'XHS_VIDEO_SOURCE_UNVERIFIED')
-    return '视频来源信息无法确认，采集已暂停；已保存的内容保留，请检查来源状态后再继续。';
+    return '部分视频无法获取，已暂停。';
   if (task.code === 'XHS_LIST_PAGE_LIMIT_REACHED')
-    return '已达到本次列表页数上限，可使用已列出的笔记；点击继续才会读取下一批，不会自动遍历全部历史。';
-  if (task.supersededByTaskId)
-    return '此任务已由新任务接续，请查看接续任务；不会再次续跑旧任务。';
+    return '已达到单次拉取上限，可点击继续。';
+  if (task.supersededByTaskId) return '已由新任务接续。';
   if (task.code === 'XHS_TASK_RECEIPT_UNCERTAIN')
-    return '上次提交的回执无法确认，已停止自动重试。请先核对本地任务与已保存内容；不能直接续跑或自动重发。';
-  if (taskSettling(task))
-    return '正在结束当前保存，请等待确认；不会重复开始任务。';
-  if (!taskFinished(task)) return '正在查看已存在任务的进度，不会创建新采集。';
-  if (task.state === 'completed')
-    return '此任务已完成，可继续阅读或导出已保存内容。';
-  if (task.code === 'XHS_SOURCE_UNKNOWN_REJECTION_BLOCKED')
-    return '来源 API 拒绝了请求，原因尚不明确；采集已停止。网页可访问不代表此接口可用，请先核查来源状态。';
-  if (task.code === 'XHS_SOURCE_VERIFICATION_BLOCKED')
-    return '历史来源请求已暂停，具体原因尚待核查；采集已停止，不会因重新连接自动解除。';
+    return '任务状态未确认，请刷新页面查看。';
+  if (taskSettling(task)) return '正在收尾，请稍候…';
+  if (!taskFinished(task)) return '';
+  if (task.state === 'completed') return '';
   if (
     task.code?.startsWith('XHS_SOURCE_') ||
     task.code === 'XHS_SESSION_REQUIRED'
   )
-    return '来源请求已暂停，请通过本机安全工具核查采集会话与来源状态后再明确连接；已保存数据保留。';
+    return '小红书访问受限或登录失效，请检查账号管理。';
   if (task.code === 'XHS_RESUME_DIRECTORY_CHANGED')
-    return '请选回此任务原来的保存目录，再继续未完成内容。';
+    return '保存目录已变更，请重新选择原目录后继续。';
   return task.resumable
-    ? `任务尚未完成${task.remaining > 0 ? `，剩余 ${task.remaining} 项` : ''}。点击“继续未完成任务”后才会再次执行；已有内容保留。`
-    : '任务尚未完成，请重新读取状态确认下一步；已有内容保留。';
+    ? `任务未完成${task.remaining > 0 ? `（剩余 ${task.remaining} 项）` : ''}，可点击继续。`
+    : '任务未完成，请稍后重试。';
 }
 export const withCachedExportSummary = (summary: string, next: string) =>
   summary ? `${summary} ${next}` : next;
 export const batchVideoWarning = (count: number) =>
-  count ? `此前 ${count} 位博主有视频暂未采集，可在任务记录中查看。` : '';
+  count ? `${count} 位博主有视频暂未下载。` : '';
 
 export function canContinueCreatorQueue(task: SubscriptionTask) {
   return (
@@ -131,34 +122,32 @@ export function selectedImageNotes<T extends { id: string; kind: string }>(
 }
 
 export function taskText(task: SubscriptionTask): string {
-  if (task.state === 'completed' && task.code)
-    return '任务回执存在限制或未确认，请检查任务状态。';
+  if (task.state === 'completed' && task.code) return '任务已完成（部分受限）';
   if (task.collectDetails || task.collectionStage) {
     if (task.collectionStage === 'listing' && task.state === 'completed')
-      return '目录已发现；正文与媒体尚未确认完成。';
+      return '目录已更新';
     const states = {
       queued: '等待中',
-      running: '采集中',
-      completed: '采集完成',
+      running: '更新中',
+      completed: '已完成',
       partial: '部分完成',
       blocked: '已暂停',
       cancelled: '已取消',
       failed: '未完成',
     };
-    const phase =
-      task.collectionStage === 'details' ? '正文与媒体' : '发现笔记';
-    return `${phase}：${states[task.state]}；已完成 ${task.completed} / ${task.total} 篇${task.failed ? `，未完成 ${task.failed} 篇` : ''}。${task.message || ''}`;
+    const phase = task.collectionStage === 'details' ? '下载内容' : '更新列表';
+    return `${phase} · ${states[task.state]}（${task.completed}/${task.total}${task.failed ? `，失败 ${task.failed}` : ''}）`;
   }
   const states = {
     queued: '等待中',
     running: '进行中',
     completed: '已完成',
     partial: '部分完成',
-    blocked: '暂时无法继续',
+    blocked: '已暂停',
     cancelled: '已取消',
     failed: '未完成',
   };
-  return `${task.kind === 'list' ? '更新笔记列表' : '下载并保存图文'}：${states[task.state]}。共 ${task.total} 篇，完成 ${task.completed}，跳过 ${task.skipped}，失败 ${task.failed}，剩余 ${task.remaining}。${task.message || ''}`;
+  return `${task.kind === 'list' ? '更新列表' : '保存笔记'} · ${states[task.state]}（${task.completed}/${task.total}${task.failed ? `，失败 ${task.failed}` : ''}）`;
 }
 
 /** Poll receipts only: a lost status response must never start another download. */

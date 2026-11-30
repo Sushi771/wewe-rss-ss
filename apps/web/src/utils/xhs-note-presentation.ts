@@ -1,31 +1,27 @@
 export function originalLinkMessage(code?: string): string {
   switch (code) {
     case 'XHS_SOURCE_UNKNOWN_REJECTION_BLOCKED':
-      return '来源 API 拒绝了请求，原因尚不明确；采集已停止，请先核查来源状态。';
     case 'XHS_SOURCE_VERIFICATION_BLOCKED':
-      return '来源明确提示需要验证，但当前没有可确认的验证入口；请先核查来源状态。';
+      return '小红书暂时限制访问，请稍后再试。';
     case 'XHS_REQUEST_BUDGET_REQUIRED':
-      return '请先设置来源请求额度，再重试。';
     case 'XHS_REQUEST_BUDGET_EXHAUSTED':
-      return '来源请求额度已用完，请在设置中调整总额度。';
-    case 'XHS_REQUEST_RATE_PAUSED':
-      return '请求间隔尚未到，请稍后再试。';
     case 'XHS_BUDGET_SCOPE_MISMATCH':
-      return '来源额度与此笔记不匹配，请重新打开设置。';
+      return '请求次数已达上限，请稍后再试。';
+    case 'XHS_REQUEST_RATE_PAUSED':
+      return '操作太频繁，请稍后再试。';
     case 'XHS_NOTE_ID_INVALID':
     case 'XHS_SUBSCRIPTION_REQUIRED':
     case 'XHS_AUTHOR_MISMATCH':
-      return '笔记来源信息不足，暂时无法打开原文。';
+      return '暂无原文链接。';
     case 'XHS_ACCESS_CONTEXT_EXPIRED':
-      return '原文链接已过期，请稍后重新准备。';
+      return '原文链接已过期，请点击重试。';
     case 'XHS_SESSION_REQUIRED':
     case 'XHS_SESSION_CHANGED':
-      return '来源连接已失效，请检查本机连接。';
     case 'XHS_LIVE_ACCESS_DISABLED':
-      return '来源访问尚未启用，请检查连接设置。';
+      return '请先在账号管理中检查小红书登录状态。';
     default:
       return code && /^XHS_SOURCE_[A-Z_]+_BLOCKED$/.test(code)
-        ? '来源暂时限制访问，请先处理本机连接状态。'
+        ? '小红书暂时限制访问，请检查账号状态。'
         : '原文暂时无法打开，请稍后重试。';
   }
 }
@@ -36,11 +32,11 @@ export function noteArchiveStatus(note: {
 }) {
   return note.status === 'complete'
     ? note.kind === 'video'
-      ? '视频已归档（播放未验证）'
+      ? '视频已归档'
       : '图文已归档'
     : note.kind === 'video' || note.status === 'video-skipped'
-      ? '目录记录 · 视频未归档'
-      : '目录记录 · 正文/媒体未完整归档';
+      ? '视频未归档'
+      : '内容未归档';
 }
 
 /** Accept only the exact saved note on the official HTTPS web origin.

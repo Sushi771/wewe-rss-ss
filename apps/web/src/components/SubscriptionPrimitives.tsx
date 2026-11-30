@@ -320,7 +320,7 @@ export function ContentLoadMore({
     >
       {error && (
         <p role="alert" className="text-sm text-red-600">
-          加载未完成，已有内容保留。
+          加载失败，请重试。
         </p>
       )}
       <Button

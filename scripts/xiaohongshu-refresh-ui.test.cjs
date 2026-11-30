@@ -291,8 +291,8 @@ test('download initial failure ends loading text and offers a working local retr
   await new Promise((resolve) => setImmediate(resolve));
   let nodes = fixture.all(fixture.render());
   assert.ok(nodes.includes('设置读取失败，请重新读取。'));
-  assert.ok(nodes.includes('本地保存设置未能读取，请重新读取。'));
-  assert.ok(!nodes.includes('正在读取设置…'));
+  assert.ok(nodes.includes('保存设置读取失败，请重新读取。'));
+  assert.ok(!nodes.includes('正在读取保存设置…'));
   const retry = nodes.find(
     (node) =>
       node.type === 'Button' && node.props.children === '重新读取下载设置',
@@ -304,5 +304,5 @@ test('download initial failure ends loading text and offers a working local retr
   nodes = fixture.all(fixture.render());
   assert.ok(nodes.includes('暂不可下载'));
   assert.ok(nodes.includes('fixture-only'));
-  assert.ok(!nodes.includes('本地保存设置未能读取，请重新读取。'));
+  assert.ok(!nodes.includes('保存设置读取失败，请重新读取。'));
 });

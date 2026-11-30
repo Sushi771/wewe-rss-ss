@@ -223,13 +223,12 @@ function fixture() {
     },
   };
 }
-test('main entry does not initiate login or upstream account reads automatically', async () => {
+test('main entry does not initiate login automatically and loads account status cleanly', async () => {
   const f = fixture();
   const view = f.render();
   assert.match(view.text, /Wechat2RSS 账号/);
-  assert.match(view.text, /旧本地账号记录（只读）/);
-  assert.equal(f.options.status.enabled, false);
-  assert.equal(f.options.legacy.enabled, false);
+  assert.doesNotMatch(view.text, /旧本地账号记录/);
+  assert.equal(f.options.status.enabled, true);
   for (const key of ['status', 'start', 'poll', 'close'])
     assert.equal(f.options[key].retry, false);
   assert.deepEqual(f.calls, []);

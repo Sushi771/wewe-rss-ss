@@ -62,7 +62,11 @@ export function XhsMetricLine({
   return (
     <span
       className="text-default-500 text-xs"
-      title={`历史快照 · ${oldestValueAt ? new Date(oldestValueAt).toLocaleString() : '未保存'} · ${snapshot?.evidence === 'verified-response' ? '已核响应' : '响应契约待核实'}`}
+      title={
+        oldestValueAt
+          ? `更新于 ${new Date(oldestValueAt).toLocaleString()}`
+          : undefined
+      }
     >
       {Object.entries(fields)
         .filter(
@@ -123,7 +127,7 @@ export function XhsCreatorMetricRefresh({
             setError(
               cause instanceof Error
                 ? cause.message
-                : '资料快照更新失败；原数据保留。',
+                : '博主资料更新失败，请重试。',
             );
           } finally {
             operation.current = false;
@@ -148,7 +152,7 @@ export function XhsNumericFilter({
   creator?: boolean;
 }) {
   const fields = creator
-    ? { fans: '粉丝', following: '关注（契约待核实）' }
+    ? { fans: '粉丝', following: '关注' }
     : { likes: '点赞', collects: '收藏', shares: '分享', comments: '评论' };
   return (
     <details className="xhs-numeric-filter">
@@ -236,9 +240,6 @@ export function XhsNumericFilter({
               value.min > value.max && (
                 <span role="alert">最小值不可大于最大值</span>
               )}
-            <span className="text-default-500">
-              平台已保存范围 · 未知排末；区间筛选排除未知
-            </span>
           </>
         )}
         {value.metric && (

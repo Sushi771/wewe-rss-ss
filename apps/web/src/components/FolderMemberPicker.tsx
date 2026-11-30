@@ -98,15 +98,12 @@ export default function FolderMemberPicker({
         <ModalBody>
           {error && (
             <div role="alert" className="text-sm text-red-600">
-              <FailureNotice
-                error={error}
-                fallback="分类保存未确认，请重新读取列表后核对。"
-              />
+              <FailureNotice error={error} fallback="保存失败，请重试。" />
             </div>
           )}
           {disabled && (
             <p role="status" className="text-sm">
-              正在保存分类，请等待确认。
+              保存中…
             </p>
           )}
           <p className="text-xs text-neutral-500">

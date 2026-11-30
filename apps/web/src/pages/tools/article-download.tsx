@@ -9,7 +9,6 @@ import {
   verificationFromDownloadError,
 } from '@web/utils/article-download-error';
 import ArticleVerificationNotice from './article-verification-notice';
-import { toast } from 'sonner';
 
 type Settings = { directory: string; askEveryTime: boolean };
 type SavedArticle = {
@@ -213,7 +212,6 @@ export default function ArticleDownload() {
     } catch (cause) {
       if (!controller.signal.aborted) {
         setError(cause instanceof Error ? cause.message : '保存失败。');
-        toast.error('公众号操作未完成，请先核对任务状态和已保存内容。');
         if (cause instanceof ArticleDownloadRequestError)
           setVerification(cause.verification);
       }
@@ -401,7 +399,7 @@ export default function ArticleDownload() {
                   saving: '正在保存',
                   saved:
                     singleTask.mediaComplete === false
-                      ? '已保存；部分图片或视频尚未确认完整'
+                      ? '已保存（部分图片待补齐）'
                       : '已保存',
                   blocked: '下载已暂停',
                   failed: '下载未完成',
@@ -417,7 +415,7 @@ export default function ArticleDownload() {
             {singleTask.state === 'waiting' && (
               <>
                 <p className="text-default-500 mt-1 text-xs">
-                  关闭页面后继续；再次打开可查看结果。
+                  后台处理中，关闭页面不影响下载。
                 </p>
                 <Button
                   size="sm"
@@ -571,13 +569,13 @@ export default function ArticleDownload() {
           )}
           {singleStatusError && (
             <div role="alert" className="mt-3 text-sm">
-              <p>状态读取失败，当前显示可能已过期。</p>
+              <p>下载状态刷新失败。</p>
               <Button
                 size="sm"
                 className="mt-2"
                 onPress={() => setSingleReadAttempt((n) => n + 1)}
               >
-                重新读取下载状态
+                重试
               </Button>
             </div>
           )}
@@ -591,7 +589,6 @@ export default function ArticleDownload() {
               role="alert"
               className="bg-danger-50 text-danger rounded-xl p-4 text-sm"
             >
-              操作未完成，请先查看任务状态。
               <FailureNotice error={error} />
             </div>
           )}
@@ -602,14 +599,11 @@ export default function ArticleDownload() {
             <div className="border-success-200 bg-success-50 rounded-lg border p-3">
               <p role="status" className="font-medium">
                 {saved.alreadySaved
-                  ? '已保存，保留已有笔记'
+                  ? '已保存（本地已有记录）'
                   : saved.mediaComplete === false
-                    ? '正文和有效图片已保存；部分图片或视频尚未确认完整'
-                    : '正文和图片已保存到本机'}
+                    ? '正文已保存（部分图片待补齐）'
+                    : '已保存到本机'}
               </p>
-              {saved.mediaComplete === false && saved.alreadySaved && (
-                <p>部分图片或视频尚未确认完整；已有正文和有效图片保留。</p>
-              )}
               {exportResultNotice(saved) && (
                 <p role="status" className="mt-1 text-sm">
                   {exportResultNotice(saved)}

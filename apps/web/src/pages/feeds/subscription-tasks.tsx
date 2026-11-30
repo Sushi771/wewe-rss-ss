@@ -38,15 +38,11 @@ function readNotifications(): Record<string, string> {
   }
 }
 function reason(state: string, code?: string) {
-  if (code === 'SUBSCRIPTION_PAUSED') return '本地订阅已停用，已有内容保留。';
-  if (code === 'LEGACY_IDENTITY_UNVERIFIED')
-    return '部分旧文章身份待核实，已隔离并保留旧正文。';
-  if (code === 'CACHE_READ_FAILED') return '内容读取未完成，请查看任务详情。';
-  if (code === 'CACHE_IMAGES_PENDING')
-    return '订阅已保留，正文已同步；部分图片或视频尚未确认完整，正文和有效图片可保存。';
-  return state === 'blocked'
-    ? '本条处理已暂停，请核对原请求状态。'
-    : '本条读取或处理未完成，请查看任务详情。';
+  if (code === 'SUBSCRIPTION_PAUSED') return '订阅已停用';
+  if (code === 'LEGACY_IDENTITY_UNVERIFIED') return '部分历史文章未匹配';
+  if (code === 'CACHE_READ_FAILED') return '内容读取失败';
+  if (code === 'CACHE_IMAGES_PENDING') return '部分图片待补齐';
+  return state === 'blocked' ? '处理已暂停' : '处理未完成';
 }
 
 /** Durable local progress only; the backend owns submission and sequencing. */
@@ -118,7 +114,7 @@ const SubscriptionTasks = ({ feeds, adding, onSaved }: Props) => {
       await (action === 'stop' ? stop : resume).mutateAsync({ batchId });
       await batches.refetch({ throwOnError: true });
     } catch {
-      setActionError('操作结果暂未确认，请重新读取进度后核对。');
+      setActionError('操作失败，请刷新后重试。');
     } finally {
       busy.current = false;
       setActing(undefined);
@@ -192,8 +188,8 @@ const SubscriptionTasks = ({ feeds, adding, onSaved }: Props) => {
       )
         toast.success(
           batch.items.some((item) => item.code === 'CACHE_IMAGES_PENDING')
-            ? `订阅已保留 ${batch.items.length} / 共 ${batch.items.length}；正文已同步；部分图片或视频尚未确认完整，正文和有效图片可保存。`
-            : `添加完成 ${batch.items.length} / 共 ${batch.items.length}`,
+            ? `已添加 ${batch.items.length} 个订阅（部分图片待补齐）`
+            : `已添加 ${batch.items.length} 个订阅`,
           { duration: 3000 },
         );
     }
@@ -209,8 +205,8 @@ const SubscriptionTasks = ({ feeds, adding, onSaved }: Props) => {
       )
         toast.success(
           task.code === 'CACHE_IMAGES_PENDING'
-            ? '订阅已保留，正文已同步；部分图片或视频尚未确认完整，正文和有效图片可保存。'
-            : '添加完成 1 / 共 1',
+            ? '订阅已添加（部分图片待补齐）'
+            : '订阅已添加',
           { duration: 3000 },
         );
       observe(
@@ -251,11 +247,6 @@ const SubscriptionTasks = ({ feeds, adding, onSaved }: Props) => {
       ]);
   }, [batches.data, legacy.tasks.data, adding, feeds]);
   const closeExceptions = () => setExceptions([]);
-  const completed = active
-    .flatMap((batch) => batch.items)
-    .filter(
-      (item) => item.bodyReady === true && item.state === 'succeeded',
-    ).length;
   const accepted =
     active
       .flatMap((batch) => batch.items)
@@ -297,7 +288,7 @@ const SubscriptionTasks = ({ feeds, adding, onSaved }: Props) => {
             value={accepted}
             maxValue={total}
             showValueLabel={false}
-            label={`已开始 ${accepted} / 共 ${total} · 内容同步 ${completed}${paused ? ' · 提交已暂停' : waiting ? ' · 等待内容同步' : ' · 处理中'}`}
+            label={`正在添加订阅 (${accepted}/${total})${paused ? ' · 已暂停' : waiting ? ' · 同步中' : ''}`}
             size="sm"
           />
           {active.map((batch) => (
@@ -309,7 +300,7 @@ const SubscriptionTasks = ({ feeds, adding, onSaved }: Props) => {
               isLoading={acting === batch.batchId}
               onPress={() => act(batch.batchId, 'stop')}
             >
-              停止未执行项
+              停止
             </Button>
           ))}
           {active
@@ -323,7 +314,7 @@ const SubscriptionTasks = ({ feeds, adding, onSaved }: Props) => {
                 isLoading={acting === batch.batchId}
                 onPress={() => act(batch.batchId, 'resume')}
               >
-                继续处理
+                继续
               </Button>
             ))}
         </section>
@@ -333,9 +324,7 @@ const SubscriptionTasks = ({ feeds, adding, onSaved }: Props) => {
         refreshError ||
         legacy.error) && (
         <p role="status" className="px-3 text-xs">
-          {refreshError || legacy.error
-            ? '列表读取失败，请重新读取。'
-            : '进度暂时无法读取。'}
+          {refreshError || legacy.error ? '列表刷新失败。' : '进度读取失败。'}
           <Button
             size="sm"
             variant="light"
@@ -354,39 +343,11 @@ const SubscriptionTasks = ({ feeds, adding, onSaved }: Props) => {
               }
             }}
           >
-            重新读取进度
+            重试
           </Button>
         </p>
       )}
       {actionError && <p role="alert">{actionError}</p>}
-      {legacy.recoverable.length > 0 && (
-        <details className="px-3 text-xs">
-          <summary>查看未完成任务（{legacy.recoverable.length}）</summary>
-          {legacy.recoverable.map((task) => (
-            <Button
-              key={task.taskId}
-              size="sm"
-              variant="light"
-              onPress={async () => {
-                if (legacy.busy.current) return;
-                legacy.busy.current = true;
-                try {
-                  await legacy.resume.mutateAsync({ taskId: task.taskId });
-                  await legacy.tasks.refetch({ throwOnError: true });
-                } catch {
-                  setActionError('状态读取失败，请重新读取。');
-                } finally {
-                  legacy.busy.current = false;
-                }
-              }}
-            >
-              {feeds.find((feed) => feed.id === task.feedId)?.mpName ||
-                '未完成任务'}
-              · 继续处理
-            </Button>
-          ))}
-        </details>
-      )}
       <Modal
         isOpen={exceptions.length > 0}
         onOpenChange={(open) => {
@@ -409,21 +370,20 @@ const SubscriptionTasks = ({ feeds, adding, onSaved }: Props) => {
         }}
       >
         <ModalContent>
-          <ModalHeader>添加需要处理（{exceptions.length} 条）</ModalHeader>
+          <ModalHeader>部分订阅需要处理（{exceptions.length} 条）</ModalHeader>
           <ModalBody tabIndex={0} aria-label="添加异常">
             <p role="alert">
               {exceptions.every((item) => item.code === 'CACHE_IMAGES_PENDING')
-                ? '订阅已保留，正文已同步；部分图片或视频尚未确认完整，正文和有效图片可保存。'
-                : '部分内容需要处理，已保存的订阅与正文保留。'}
+                ? '订阅已添加，部分图片待补齐。'
+                : '以下订阅未能全部完成：'}
             </p>
-            <details className="subscription-task-reason">
-              <summary>查看需要处理的订阅</summary>
+            <div className="subscription-task-reason space-y-1">
               {exceptions.map((item) => (
                 <p key={item.key}>
                   {item.name}：{reason(item.state, item.code)}
                 </p>
               ))}
-            </details>
+            </div>
             {[
               ...new Set(
                 exceptions.flatMap((item) =>
@@ -470,7 +430,6 @@ const SubscriptionTasks = ({ feeds, adding, onSaved }: Props) => {
               ))}
           </ModalBody>
           <ModalFooter>
-            <span className="text-xs">关闭提示不取消后台任务。</span>
             <Button variant="flat" onPress={closeExceptions}>
               知道了
             </Button>
