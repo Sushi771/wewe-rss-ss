@@ -36,7 +36,11 @@ import {
   archiveProviderImages,
   supplementSavedBodyImages,
 } from './archive-provider-images';
-import { decodeInlineImage } from './image-fetch';
+import {
+  isArchivedImageSrc,
+  readArchivedImageSync,
+  saveLocalMediaImage,
+} from './local-media-store';
 import {
   assertSavedMediaSnapshots,
   retainUnconfirmedSavedMedia,
@@ -130,7 +134,7 @@ export class CollectionService {
         page.articles.some((article) =>
           load(article.contentHtml || '')('img')
             .toArray()
-            .some((image) => !(image.attribs.src || '').startsWith('data:')),
+            .some((image) => !isArchivedImageSrc(image.attribs.src || '')),
         )
       )
         throw new Error('WEREAD_REPLAY_IMAGE_CACHE_MISSING');
@@ -1633,7 +1637,7 @@ export class CollectionService {
               .toArray()
               .some((img) => {
                 try {
-                  decodeInlineImage($(img).attr('src') || '');
+                  readArchivedImageSync($(img).attr('src') || '');
                   return false;
                 } catch {
                   return true;
@@ -2035,10 +2039,12 @@ export class CollectionService {
                       ? 'webp'
                       : '';
               if (!mime) throw new Error('不是支持的图片格式');
-              node.attr(
-                'src',
-                `data:image/${mime};base64,${buffer.toString('base64')}`,
+              const saved = await saveLocalMediaImage(
+                'wechat',
+                buffer,
+                `image/${mime}`,
               );
+              node.attr('src', saved.url);
             } catch {
               warnings.push(`本地图片未读入：${path.basename(file.path)}`);
             }

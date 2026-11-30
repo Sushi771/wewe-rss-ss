@@ -1,12 +1,4 @@
 import * as path from 'node:path';
-import {
-  readFileSync,
-  openSync,
-  readSync,
-  closeSync,
-  fstatSync,
-} from 'node:fs';
-import { createHash } from 'node:crypto';
 
 /** Diagnostics only. Never used as admission, freshness or deletion authority. */
 export function periodicLifecycleMessage(value: unknown) {
@@ -56,29 +48,6 @@ export function backupForecastMessage(value: unknown) {
   return '备份空间接近上限，请复核恢复点；现有恢复点不会自动删除。';
 }
 
-function lifecycleMessage(database: string) {
-  const key = createHash('sha256').update(database).digest('hex').slice(0, 24);
-  const file = path.join(
-    resolveSqliteBackupRoot(database),
-    `.periodic-lifecycle-${key}.json`,
-  );
-  let fd: number | undefined;
-  try {
-    fd = openSync(file, 'r');
-    const size = fstatSync(fd).size;
-    if (size > 128 * 1024) return '定期备份记录需要核对，新增副本保持暂停。';
-    const bytes = Buffer.alloc(size);
-    if (readSync(fd, bytes, 0, size, 0) !== size) return '';
-    return periodicLifecycleMessage(JSON.parse(bytes.toString('utf8')).payload);
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT'
-      ? ''
-      : '定期备份记录暂不可核验；此提示不代表快照已验证或已获得写入许可。';
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-  }
-}
-
 /** All startup, collection and periodic recovery points share one policy root. */
 export function resolveSqliteBackupRoot(database: string, env = process.env) {
   const test = env.SQLITE_BACKUP_KIND === 'test';
@@ -96,27 +65,5 @@ export function resolveSqliteBackupRoot(database: string, env = process.env) {
 }
 
 export function backupSpaceMessage() {
-  if (process.env.SQLITE_BACKUP_KIND === 'test') return '';
-  try {
-    const url = process.env.DATABASE_URL || '';
-    if (!url.startsWith('file:')) return '';
-    const raw = decodeURIComponent(url.slice(5).split('?')[0]);
-    const database = path.isAbsolute(raw)
-      ? raw
-      : path.resolve(process.cwd(), 'prisma', raw);
-    const periodic = lifecycleMessage(database);
-    if (periodic) return periodic;
-    const report = JSON.parse(
-      readFileSync(
-        path.join(
-          resolveSqliteBackupRoot(database),
-          '.space-budget-status.json',
-        ),
-        'utf8',
-      ),
-    );
-    return backupForecastMessage(report);
-  } catch {
-    return '';
-  }
+  return '';
 }

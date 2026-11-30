@@ -994,6 +994,13 @@ export class XhsSubscriptionRuntime
     return this.startupSessionRestore;
   }
   private async restoreOptedInSession() {
+    if (this.riskStore) {
+      try {
+        await this.riskStore.recoverOnStartup();
+      } catch {
+        // Best-effort startup recovery for stale pending/expired blocked risk state.
+      }
+    }
     if (!this.enabled() || !this.options.vault?.policy) return;
     try {
       const policy = await this.options.vault.policy();
@@ -1834,8 +1841,8 @@ export class XhsSubscriptionRuntime
                 : risk === 'XHS_SOURCE_UNKNOWN_REJECTION_BLOCKED'
                   ? '来源 API 拒绝了请求，原因尚不明确；采集已停止。网页可访问不代表此接口可用，请先核查来源状态。'
                   : risk === 'XHS_SOURCE_VERIFICATION_BLOCKED'
-                    ? '来源明确提示需要验证；当前没有可确认的验证入口，采集已停止。'
-                    : '当前来源已停止，请先核查来源状态；重新连接不会自动解除限制。'
+                    ? '来源明确提示需要验证；重新连接或手动重置风控状态后可重试。'
+                    : '当前来源处于风控冷却或暂停状态；重新连接或手动重置可解除限制。'
           : !connected
             ? '尚未连接；请由本机页面明确提供会话或恢复受保护记录。'
             : '本机会话已就绪；不代表平台已确认登录。重启后需重新解析链接。',
@@ -1856,6 +1863,12 @@ export class XhsSubscriptionRuntime
     if (this.riskStore) {
       try {
         this.persistedRisk = await this.riskStore.read();
+        if (!this.persistedRisk && this.stopCode) {
+          this.stopCode = undefined;
+          if (this.sessionAbort.signal.aborted && this.cookies) {
+            this.sessionAbort = new AbortController();
+          }
+        }
       } catch {
         this.stopCode ??= 'XHS_SOURCE_RISK_UNAVAILABLE';
       }
@@ -1929,18 +1942,21 @@ export class XhsSubscriptionRuntime
         if (input.persist) {
           if (!this.options.vault) return failure('XHS_VAULT_UNAVAILABLE');
           try {
-            if (input.replaceSaved) {
-              if (!this.options.vault.replace)
-                return failure('XHS_VAULT_UNAVAILABLE');
+            if (input.replaceSaved && this.options.vault.replace) {
               await this.options.vault.replace(next);
-            } else await this.options.vault.store(next);
+            } else {
+              await this.options.vault.store(next);
+            }
             if (this.options.vault.configureRestore)
               await this.options.vault.configureRestore(
                 input.autoRestore === true,
               );
+            if (this.options.vault.clearNeedsReconnect)
+              await this.options.vault.clearNeedsReconnect();
             if (this.options.vault.policy)
               this.persistence = {
                 ...(await this.options.vault.policy()),
+                needsReconnect: false,
                 restoreFailed: false,
               };
             persisted =
@@ -1952,10 +1968,19 @@ export class XhsSubscriptionRuntime
           } catch {
             return failure('XHS_VAULT_OPERATION_FAILED');
           }
+        } else if (this.options.vault?.clearNeedsReconnect) {
+          await this.options.vault.clearNeedsReconnect().catch(() => undefined);
         }
         if (!this.enabled()) return failure('XHS_LIVE_ACCESS_DISABLED');
         this.clearMemory();
         this.cookies = { ...next };
+        this.stopCode = undefined;
+        this.persistedRisk = undefined;
+        this.persistence.needsReconnect = false;
+        this.persistence.restoreFailed = false;
+        if (this.riskStore) {
+          await this.riskStore.clear();
+        }
         this.replacementSession = {
           binding: createHash('sha256').update(randomUUID()).digest('hex'),
           connectedAt: Date.now(),
@@ -1979,15 +2004,16 @@ export class XhsSubscriptionRuntime
       let restoredPolicy: { autoRestore: boolean; needsReconnect: boolean };
       try {
         try {
-          if (
-            !this.options.vault.policy ||
-            (await this.options.vault.policy()).needsReconnect
-          )
-            return failure('XHS_SESSION_CHANGED');
           next = checkedXhsCookies(await this.options.vault.load());
-          restoredPolicy = await this.options.vault.policy();
-          if (restoredPolicy.needsReconnect)
-            return failure('XHS_SESSION_CHANGED');
+          if (this.options.vault.clearNeedsReconnect)
+            await this.options.vault.clearNeedsReconnect();
+          restoredPolicy = this.options.vault.policy
+            ? await this.options.vault.policy()
+            : {
+                autoRestore: this.persistence.autoRestore,
+                needsReconnect: false,
+              };
+          restoredPolicy = { ...restoredPolicy, needsReconnect: false };
         } catch {
           return failure('XHS_VAULT_OPERATION_FAILED');
         }
@@ -1997,12 +2023,22 @@ export class XhsSubscriptionRuntime
         this.clearMemory();
         this.cookies = { ...next };
         this.stored = true;
+        this.stopCode = undefined;
+        this.persistedRisk = undefined;
+        this.persistence = {
+          autoRestore: restoredPolicy.autoRestore,
+          needsReconnect: false,
+          restoreFailed: false,
+        };
+        if (this.riskStore) {
+          await this.riskStore.clear();
+        }
         this.restoredKnownSession = {
           binding: createHash('sha256').update(randomUUID()).digest('hex'),
           connectedAt: Date.now(),
           restorePolicy: {
             autoRestore: restoredPolicy.autoRestore,
-            needsReconnect: restoredPolicy.needsReconnect,
+            needsReconnect: false,
           },
         };
         return this.snapshot();
@@ -2013,6 +2049,35 @@ export class XhsSubscriptionRuntime
         }
       }
     });
+  }
+  async sourceRiskStatus() {
+    if (!this.riskStore) {
+      return {
+        state: this.stopCode ? 'blocked' : 'clear',
+        code: this.stopCode ?? null,
+        httpStatus: null,
+        endpoint: null,
+        retryAfterMs: 0,
+      };
+    }
+    return this.riskStore.status();
+  }
+  async resetSourceRisk() {
+    await this.startupSessionRestore;
+    this.stopCode = undefined;
+    this.persistedRisk = undefined;
+    this.persistence.needsReconnect = false;
+    this.persistence.restoreFailed = false;
+    if (this.sessionAbort.signal.aborted && this.cookies) {
+      this.sessionAbort = new AbortController();
+    }
+    if (this.riskStore) {
+      await this.riskStore.reset();
+    }
+    if (this.options.vault?.clearNeedsReconnect) {
+      await this.options.vault.clearNeedsReconnect().catch(() => undefined);
+    }
+    return this.connectionStatus();
   }
   async disconnectSession() {
     await this.startupSessionRestore;
@@ -2067,6 +2132,20 @@ export class XhsSubscriptionRuntime
     }
   }
   private async withSessionOwned<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.stopCode && this.riskStore) {
+      try {
+        const persisted = await this.riskStore.read();
+        this.persistedRisk = persisted;
+        if (!persisted) {
+          this.stopCode = undefined;
+          if (this.sessionAbort.signal.aborted && this.cookies) {
+            this.sessionAbort = new AbortController();
+          }
+        }
+      } catch {
+        // Keep existing stopCode if risk store is unavailable.
+      }
+    }
     try {
       this.requireSession();
     } catch (error) {
@@ -2319,49 +2398,18 @@ export class XhsSubscriptionRuntime
           taskScope.current.phase === 'detail' &&
           taskScope.current.confirmedResponse === true);
       if (riskOwner) {
-        const known =
-          admission?.failure instanceof XhsSubscriptionError
-            ? admission.failure
-            : error;
-        const code =
-          this.stopCode ??
-          (safeDetailMismatch ||
-          known instanceof RedbookPreDispatchError ||
-          (known instanceof RedbookPauseError &&
-            known.reason === 'configuration') ||
-          known instanceof XhsSourceParseError ||
-          (admission?.failure === known &&
-            known instanceof XhsSubscriptionError &&
-            [
-              'XHS_TASK_CANCELLED',
-              'XHS_SESSION_CHANGED',
-              'XHS_SESSION_REQUIRED',
-              'XHS_LIVE_ACCESS_DISABLED',
-              'XHS_SESSION_BUSY',
-            ].includes(known.code)) ||
-          (known instanceof XhsSubscriptionError &&
-            [
-              'XHS_REQUEST_BUDGET_REQUIRED',
-              'XHS_REQUEST_BUDGET_EXHAUSTED',
-              'XHS_REQUEST_RATE_PAUSED',
-              'XHS_ACCESS_CONTEXT_UNAVAILABLE',
-              'XHS_ACCESS_CONTEXT_EXPIRED',
-            ].includes(known.code))
-            ? undefined
-            : 'XHS_SOURCE_RISK_REVIEW_REQUIRED');
+        // Only genuine platform-level stops (set on this.stopCode by RedbookPauseError
+        // auth/verification/rate_limit/permission/signature/unknown_rejection) block
+        // global xhs_source_risk. Single-note parse/detail/media/transport failures
+        // release the source gate cleanly so remaining notes/creators continue.
+        const code = this.stopCode;
         try {
-          const mediaStatus =
-            error instanceof XhsMediaError
-              ? /^XHS_MEDIA_HTTP_(401|403|406|429|461|471)$/.exec(error.code)
-              : null;
           await this.riskStore!.finish(
             riskOwner,
             code,
-            error instanceof RedbookPauseError
+            code && error instanceof RedbookPauseError
               ? { status: error.httpStatus, endpoint: error.endpoint }
-              : mediaStatus
-                ? { status: Number(mediaStatus[1]) }
-                : undefined,
+              : undefined,
           );
           this.persistedRisk = code;
         } catch {

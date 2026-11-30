@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import { load } from 'cheerio';
-import { decodeInlineImage } from './image-fetch';
+import {
+  readArchivedImageSync,
+  saveLocalMediaImageSync,
+} from './local-media-store';
 import { verifiedDownloadBody } from '../article-verified-download';
 import type { XhsMediaManifest, XhsMediaResumeStore } from './xhs-native-media';
 
@@ -103,7 +106,9 @@ export function xhsMediaTaskStore(
     const raw = $(nodes[0]).attr('src');
     if (!raw) return null;
     try {
-      return hash(decodeInlineImage(raw).bytes) === receipt.sha256 ? raw : null;
+      return hash(readArchivedImageSync(raw).bytes) === receipt.sha256
+        ? raw
+        : null;
     } catch {
       return null;
     }
@@ -224,7 +229,7 @@ export function xhsMediaTaskStore(
             if (!inline) continue;
             let bytes: Buffer;
             try {
-              bytes = decodeInlineImage(inline).bytes;
+              bytes = readArchivedImageSync(inline).bytes;
             } catch {
               continue;
             }
@@ -333,7 +338,8 @@ export function xhsMediaTaskStore(
           prior?.state === 'saved'
         )
           return bad();
-        const bytes = decodeInlineImage(inlineData).bytes,
+        const decoded = readArchivedImageSync(inlineData),
+          bytes = decoded.bytes,
           sha256 = hash(bytes);
         if (prior?.state !== 'started') {
           let matched = false;
@@ -343,7 +349,11 @@ export function xhsMediaTaskStore(
               candidate.resourceKey === image.resourceKey
             ) {
               const previous = await verified(tx, manifest, candidate.ordinal);
-              if (previous === inlineData) {
+              if (
+                previous === inlineData ||
+                (previous &&
+                  hash(readArchivedImageSync(previous).bytes) === sha256)
+              ) {
                 matched = true;
                 break;
               }
@@ -364,9 +374,10 @@ export function xhsMediaTaskStore(
           return bad();
         const marker = `${manifest.version}:${ordinal}`;
         if (html.includes(`data-xhs-media="${marker}"`)) return bad();
+        const savedMedia = saveLocalMediaImageSync('xhs', bytes, decoded.type);
         const updated = html.replace(
           /<\/div>\s*$/i,
-          `<img data-xhs-media="${marker}" src="${inlineData}"></div>`,
+          `<img data-xhs-media="${marker}" src="${savedMedia.url}"></div>`,
         );
         verifiedDownloadBody(updated);
         const changed =

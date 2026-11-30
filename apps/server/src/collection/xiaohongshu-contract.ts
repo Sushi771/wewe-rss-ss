@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { decodeInlineImage } from './image-fetch';
+import { readArchivedImageSync } from './local-media-store';
 import type { XhsMetricSnapshot } from '@wewe-rss/shared';
 
 // Internal normalized contract only. No A/B response mapping, URL fetch, database
@@ -79,7 +79,7 @@ export function xhsArchiveDraft(
   const images = Array.from(input.images, (image, index) => {
     if (!image || image.ordinal !== index + 1)
       throw new Error('XHS_IMAGE_ORDER_INVALID');
-    const decoded = decodeInlineImage(image.inlineData);
+    const decoded = readArchivedImageSync(image.inlineData);
     totalImageBytes += decoded.bytes.length;
     if (totalImageBytes > 20_000_000)
       throw new Error('XHS_MEDIA_BUDGET_EXCEEDED');

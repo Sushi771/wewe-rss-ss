@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { canonicalArticleUrl } from './collection-format';
 import { assertSavedArticleIdentity } from './article-body-retry';
 import { allowedImageUrl, decodeInlineImage } from './image-fetch';
+import { isArchivedImageSrc, readArchivedImageSync } from './local-media-store';
 import { ProviderPage } from './subscription-provider';
 
 const hash = (bytes: string | Buffer) =>
@@ -153,12 +154,12 @@ export function inspectSavedMedia(html: string | null) {
     if (/url\s*\(/i.test($(node).attr('style') || $(node).text())) unknown++;
   for (const image of scope.find('img').toArray()) {
     const src = $(image).attr('src') || '';
-    if (!src.startsWith('data:image/')) {
+    if (!isArchivedImageSrc(src)) {
       if ($(image).attr('data-src') || src) missing++;
       else unknown++;
     } else {
       try {
-        decodeInlineImage(src);
+        readArchivedImageSync(src);
       } catch {
         unknown++;
       }
@@ -264,7 +265,7 @@ export async function prepareSavedMediaWrite(
         .flatMap((image) => {
           const node = $(image),
             src = node.attr('src') || '';
-          return src.startsWith('data:image/')
+          return isArchivedImageSrc(src)
             ? []
             : [node.attr('data-src') || src].filter(Boolean);
         }),

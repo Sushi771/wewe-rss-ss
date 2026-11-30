@@ -23,7 +23,9 @@ function remoteImageTag(html: string) {
     if (
       (tag.includes(' data-src="http') || tag.includes(" data-src='http")) &&
       !tag.includes(' src="data:image/') &&
-      !tag.includes(" src='data:image/")
+      !tag.includes(" src='data:image/") &&
+      !tag.includes(' src="/media/') &&
+      !tag.includes(" src='/media/")
     )
       return true;
     offset = end + 1;

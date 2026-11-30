@@ -3,6 +3,7 @@ import { load } from 'cheerio';
 import { canonicalArticleUrl } from './collection-format';
 import { assertSavedArticleIdentity } from './article-body-retry';
 import { allowedImageUrl } from './image-fetch';
+import { isArchivedImageSrc } from './local-media-store';
 import {
   inspectSavedMedia,
   SavedMediaSnapshot,
@@ -38,7 +39,7 @@ export function automaticMediaSources(html: string) {
   let unknown = state.unknown;
   for (const image of $('img').toArray()) {
     const src = $(image).attr('src') || '';
-    if (src.startsWith('data:image/')) continue;
+    if (isArchivedImageSrc(src)) continue;
     const source = $(image).attr('data-src') || src;
     if (!source) continue;
     try {
@@ -94,9 +95,12 @@ export function automaticMediaPlan(
     for (const image of $('img').toArray()) {
       const node = $(image),
         src = node.attr('src') || '';
-      if (src.startsWith('data:image/')) continue;
+      if (isArchivedImageSrc(src)) continue;
       const inline = images.get(node.attr('data-src') || src);
-      if (inline) node.attr('src', inline).removeAttr('data-src');
+      if (inline)
+        node
+          .attr('src', `/media/wechat/00/${'0'.repeat(64)}.webp`)
+          .removeAttr('data-src');
     }
     // Leave room for explicit pending markers added by the protected merge.
     if (Buffer.byteLength($.html()) + 512 > AUTOMATIC_MEDIA_BODY_LIMIT)

@@ -58,6 +58,7 @@ import {
   XhsNormalizedCandidate,
   xhsArchiveDraft,
 } from './xiaohongshu-contract';
+import { saveLocalMediaImage } from './local-media-store';
 import type { mapRedbookBasicDetail } from './redbook-response';
 import type { XhsMediaManifest } from './xhs-native-media';
 import { verifiedDownloadBody } from '../article-verified-download';
@@ -222,6 +223,7 @@ export interface XhsSubscriptionSource {
     noteId: string,
     signal?: AbortSignal,
   ): Promise<XhsNormalizedCandidate>;
+  hasBlockingSourceState?(): boolean;
 }
 type Task = XhsSubscriptionTask & {
   schedule?: { round: string; phase: 'basic' | 'media'; batch?: number };
@@ -384,6 +386,33 @@ const esc = (s: string) =>
     /[&<>"]/g,
     (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!,
   );
+const GLOBAL_XHS_STOP_CODES = new Set([
+  'XHS_SOURCE_AUTHENTICATION_BLOCKED',
+  'XHS_SOURCE_VERIFICATION_BLOCKED',
+  'XHS_SOURCE_UNKNOWN_REJECTION_BLOCKED',
+  'XHS_SOURCE_PERMISSION_BLOCKED',
+  'XHS_SOURCE_SIGNATURE_BLOCKED',
+  'XHS_SOURCE_RATE_LIMIT_BLOCKED',
+  'XHS_SOURCE_RISK_UNAVAILABLE',
+  'XHS_SESSION_REQUIRED',
+  'XHS_SESSION_CHANGED',
+  'XHS_SESSION_BUSY',
+  'XHS_LIVE_ACCESS_DISABLED',
+  'XHS_TASK_CANCELLED',
+  'XHS_TASK_SUPERSEDED',
+  'XHS_SUBSCRIPTION_CHANGED',
+  'XHS_REQUEST_BUDGET_REQUIRED',
+  'XHS_REQUEST_BUDGET_EXHAUSTED',
+  'XHS_SOURCE_UNCONFIGURED',
+]);
+function isGlobalXhsStopError(
+  error: unknown,
+  source?: XhsSubscriptionSource,
+): boolean {
+  if (source?.hasBlockingSourceState?.()) return true;
+  const code = xhsPublicCode(error, '');
+  return GLOBAL_XHS_STOP_CODES.has(code);
+}
 export function subscriptionUrl(raw: string) {
   try {
     return xhsPublicInputUrl(raw).href;
@@ -2345,8 +2374,6 @@ export class XhsSubscriptionService implements OnModuleInit {
         !t.reuseCompleteCache
       ) {
         const history = await readHistoryHandoffs(this.db);
-        if (history.profilePendingCreators.includes(t.creatorId))
-          return reject('XHS_SOURCE_HISTORY_REVIEW_REQUIRED');
         t.historyExcludedIds = history.excludedByCreator[t.creatorId] ?? [];
         await this.prepareScheduledContext(t, creator.externalAuthorId!);
       }
@@ -2458,7 +2485,6 @@ export class XhsSubscriptionService implements OnModuleInit {
                 t.items[id] = 'failed';
                 if (t.basicOnly)
                   t.basicResults = { ...t.basicResults, [id]: 'missing' };
-                t.code = 'XHS_DETAIL_OUTCOME_UNKNOWN';
                 t.sourceFailures = {
                   ...t.sourceFailures,
                   [id]: {
@@ -2469,9 +2495,8 @@ export class XhsSubscriptionService implements OnModuleInit {
                   },
                 };
                 t.remaining = t.total - t.completed - t.skipped - t.failed;
-                t.state = 'blocked';
                 await this.persist(t);
-                break;
+                continue;
               }
             }
             if (
@@ -2565,11 +2590,17 @@ export class XhsSubscriptionService implements OnModuleInit {
                 t.failed++;
                 t.items[id] = 'failed';
                 t.basicResults = { ...t.basicResults, [id]: 'missing' };
-                t.code = 'XHS_DETAIL_OUTCOME_UNKNOWN';
+                t.sourceFailures = {
+                  ...t.sourceFailures,
+                  [id]: {
+                    phase: 'detail',
+                    code: 'XHS_DETAIL_OUTCOME_UNKNOWN',
+                    dispatched: false,
+                  },
+                };
                 t.remaining = t.total - t.completed - t.skipped - t.failed;
-                t.state = 'blocked';
                 await this.persist(t);
-                break;
+                continue;
               }
               failurePhase = 'detail';
               await this.withSourceCheckpoint(
@@ -2899,11 +2930,17 @@ export class XhsSubscriptionService implements OnModuleInit {
                 if (await hasTaskDetailUnknown(this.db, creator.id, tuple[2])) {
                   t.failed++;
                   t.items[id] = 'failed';
-                  t.code = 'XHS_DETAIL_OUTCOME_UNKNOWN';
+                  t.sourceFailures = {
+                    ...t.sourceFailures,
+                    [id]: {
+                      phase: 'detail',
+                      code: 'XHS_DETAIL_OUTCOME_UNKNOWN',
+                      dispatched: false,
+                    },
+                  };
                   t.remaining = t.total - t.completed - t.skipped - t.failed;
-                  t.state = 'blocked';
                   await this.persist(t);
-                  break;
+                  continue;
                 }
                 failurePhase = 'detail';
                 await this.withSourceCheckpoint(
@@ -2982,21 +3019,19 @@ export class XhsSubscriptionService implements OnModuleInit {
                       (!video && !draft.readyForEvidenceCheck)
                     )
                       return reject('XHS_DETAIL_INCOMPLETE');
+                    const storedImages = await Promise.all(
+                      draft.images.map((i) =>
+                        saveLocalMediaImage('xhs', i.bytes, i.type),
+                      ),
+                    );
                     const html = verifiedDownloadBody(
                       '<div id="js_content">' +
                         draft.text
                           .split('\n')
                           .map((p) => '<p>' + esc(p) + '</p>')
                           .join('') +
-                        draft.images
-                          .map(
-                            (i) =>
-                              '<img src="data:' +
-                              i.type +
-                              ';base64,' +
-                              i.bytes.toString('base64') +
-                              '">',
-                          )
+                        storedImages
+                          .map((img) => `<img src="${img.url}">`)
                           .join('') +
                         (video && !draft.text.trim() && !draft.images.length
                           ? '<p title="wewe-empty-video-caption">Video</p>'
@@ -3185,7 +3220,6 @@ export class XhsSubscriptionService implements OnModuleInit {
               t.items[id] = 'failed';
               if (t.basicOnly)
                 t.basicResults = { ...t.basicResults, [id]: 'missing' };
-              t.code = 'XHS_DETAIL_OUTCOME_UNKNOWN';
               t.sourceFailures = {
                 ...t.sourceFailures,
                 [id]: {
@@ -3196,21 +3230,20 @@ export class XhsSubscriptionService implements OnModuleInit {
                 },
               };
               t.remaining = t.total - t.completed - t.skipped - t.failed;
-              t.state = t.completed || t.skipped ? 'partial' : 'blocked';
-              t.message = '来源结果未确认，后续请求已停止。';
               await this.persist(t);
-              break;
+              continue;
             }
+            const failureCode = xhsPublicCode(
+              error,
+              failurePhase === 'detail'
+                ? 'XHS_SOURCE_FAILURE_UNCLASSIFIED'
+                : 'XHS_LOCAL_OPERATION_FAILED',
+            );
             t.sourceFailures = {
               ...t.sourceFailures,
               [id]: {
                 phase: failurePhase,
-                code: xhsPublicCode(
-                  error,
-                  failurePhase === 'detail'
-                    ? 'XHS_SOURCE_FAILURE_UNCLASSIFIED'
-                    : 'XHS_LOCAL_OPERATION_FAILED',
-                ),
+                code: failureCode,
                 errorKind: safeFailureKind(error),
                 dispatched: 'unknown',
                 ...this.source?.taskDiagnostic?.(),
@@ -3218,13 +3251,21 @@ export class XhsSubscriptionService implements OnModuleInit {
             };
             t.failed++;
             t.items[id] = 'failed';
-            // Unknown provider failures may be authentication/verification stops.
-            // Do not continue dispatching the rest of a batch after such a stop.
-            t.state = t.completed || t.skipped ? 'partial' : 'blocked';
-            t.code = xhsPublicCode(error, 'XHS_DOWNLOAD_BLOCKED');
-            if (t.code === 'XHS_VIDEO_CACHE_UNAVAILABLE')
-              t.code = 'XHS_VIDEO_SOURCE_UNVERIFIED';
-            t.message = '下载已停止，请检查连接或本地保存状态。';
+            if (t.basicOnly)
+              t.basicResults = { ...t.basicResults, [id]: 'missing' };
+            if (isGlobalXhsStopError(error, this.source)) {
+              // Genuine platform/session/budget stop halts the current batch.
+              t.state = t.completed || t.skipped ? 'partial' : 'blocked';
+              t.code = xhsPublicCode(error, 'XHS_DOWNLOAD_BLOCKED');
+              if (t.code === 'XHS_VIDEO_CACHE_UNAVAILABLE')
+                t.code = 'XHS_VIDEO_SOURCE_UNVERIFIED';
+              t.message = '下载已停止，请检查连接或本地保存状态。';
+            } else {
+              // Per-note parse/detail/media failure: record this note as failed and continue.
+              t.remaining = t.total - t.completed - t.skipped - t.failed;
+              await this.persist(t);
+              continue;
+            }
           }
           t.remaining = t.total - t.completed - t.skipped - t.failed;
           await this.persist(t);
@@ -3409,8 +3450,28 @@ export class XhsSubscriptionService implements OnModuleInit {
           id,
           manifest.images.map((image) => image.resourceKey),
         )
-      )
-        throw new XhsSubscriptionError('XHS_SOURCE_OUTCOME_UNKNOWN');
+      ) {
+        t.scheduledMediaResults = {
+          ...t.scheduledMediaResults,
+          [id]: 'needs-review',
+        };
+        t.sourceFailures = {
+          ...t.sourceFailures,
+          [id]: {
+            phase: 'local',
+            code: 'XHS_SOURCE_OUTCOME_UNKNOWN',
+            errorKind: 'Error',
+            dispatched: 'unknown',
+          },
+        };
+        if (!manual) {
+          t.failed++;
+          t.items[id] = 'failed';
+          t.remaining = t.total - t.completed - t.skipped - t.failed;
+        }
+        await this.persist(t);
+        continue;
+      }
       const gate = async (
         tx: Pick<Prisma.TransactionClient, '$queryRaw' | '$executeRaw'>,
       ) => {
@@ -3441,34 +3502,50 @@ export class XhsSubscriptionService implements OnModuleInit {
         false,
         { allowCompleteAppend: true, allowLocalReview: true },
       );
-      const result = await this.source.withScheduledMediaSession(
-        async (transport) => {
-          const adopted = await store.adoptVerified(manifest);
-          if (adopted < 0) return { pending: 0, needsReview: true };
-          try {
-            return {
-              ...(await resumeXhsMedia(
-                manifest,
-                (key) =>
-                  this.source!.getTransientMediaUrl?.(
-                    manifest.authorId,
-                    manifest.noteId,
-                    manifest.version,
-                    key,
-                  ),
-                store,
-                transport,
-              )),
-              needsReview: false,
-            };
-          } catch (error) {
-            if (error instanceof XhsMediaLocalResponseError)
-              return { pending: 0, needsReview: true };
-            throw error;
-          }
-        },
-        id,
-      );
+      let result: { pending: number; needsReview: boolean };
+      try {
+        result = await this.source.withScheduledMediaSession(
+          async (transport) => {
+            const adopted = await store.adoptVerified(manifest);
+            if (adopted < 0) return { pending: 0, needsReview: true };
+            try {
+              return {
+                ...(await resumeXhsMedia(
+                  manifest,
+                  (key) =>
+                    this.source!.getTransientMediaUrl?.(
+                      manifest.authorId,
+                      manifest.noteId,
+                      manifest.version,
+                      key,
+                    ),
+                  store,
+                  transport,
+                )),
+                needsReview: false,
+              };
+            } catch (error) {
+              if (error instanceof XhsMediaLocalResponseError)
+                return { pending: 0, needsReview: true };
+              throw error;
+            }
+          },
+          id,
+        );
+      } catch (error) {
+        if (isGlobalXhsStopError(error, this.source)) throw error;
+        t.sourceFailures = {
+          ...t.sourceFailures,
+          [id]: {
+            phase: 'local',
+            code: xhsPublicCode(error, 'XHS_MEDIA_FETCH_FAILED'),
+            errorKind: safeFailureKind(error),
+            dispatched: 'unknown',
+            ...this.source?.taskDiagnostic?.(),
+          },
+        };
+        result = { pending: 0, needsReview: true };
+      }
       const check = t.basicImageChecks?.[id];
       if (
         manual &&

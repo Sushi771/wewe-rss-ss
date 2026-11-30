@@ -7,23 +7,24 @@ import { json, urlencoded } from 'express';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { ConfigurationType } from './configuration';
 import { join } from 'path';
-import { readFileSync } from 'fs';
+import { mkdirSync, readFileSync } from 'fs';
 import { assertPrivateConfig, privateAccessGuard } from './private-access';
+import { resolveMediaRoot } from './collection/local-media-store';
 import {
   startSnapshotsAfterStartupAudit,
   startupAuditHttpGuard,
 } from './startup-audit';
 import { recoveryHoldHttp } from './recovery-hold-http';
 import {
-  startSqliteSnapshotGuard,
-  stopSqliteSnapshotGuard,
-} from './collection/sqlite-snapshot-guard';
+  startDailySqliteBackup,
+  stopDailySqliteBackup,
+} from './collection/daily-sqlite-backup';
 import {
   readBrowserTaskOptIn,
   browserTaskApplication,
   mountBrowserTaskTransport,
 } from './browser-task.opt-in';
-import { startSqliteRetentionMaintenance } from './collection/sqlite-retention-maintenance';
+import { defaultWechat2RssSourceGate } from './collection/wechat2rss-source-gate';
 
 process.on('unhandledRejection', (reason, promise) => {
   console.error('Unhandled Rejection at:', promise, 'reason:', reason);
@@ -97,6 +98,13 @@ async function bootstrap() {
   app.useStaticAssets(join(process.cwd(), 'client', 'assets'), {
     prefix: '/dash/assets/',
   });
+  const mediaRoot = resolveMediaRoot();
+  mkdirSync(mediaRoot, { recursive: true });
+  app.useStaticAssets(mediaRoot, {
+    prefix: '/media/',
+    maxAge: '365d',
+    immutable: true,
+  });
   app.setBaseViewsDir(join(process.cwd(), 'client'));
   app.setViewEngine('hbs');
 
@@ -111,40 +119,29 @@ async function bootstrap() {
   const trpc = app.get(TrpcRouter);
   trpc.applyMiddleware(app);
 
-  await app.listen(port, host);
-  // Review planning stays independent of startup/backup capacity write gates.
-  let stopRetention: () => void = () => undefined;
   try {
-    const update = (globalThis as any)[
-      Symbol.for('wewe.installed-startup-gate.v1')
-    ];
-    if (!update || update.writesAllowed())
-      stopRetention = startSqliteRetentionMaintenance();
-    else
-      void update
-        .waitUntilEnabled()
-        .then((enabled: boolean) => {
-          if (enabled && !closed)
-            stopRetention = startSqliteRetentionMaintenance();
-        })
-        .catch(() => {
-          console.warn('[UPDATE_RETENTION_START_DEFERRED]');
-        });
-  } catch {
-    console.warn('[SQLITE_RETENTION_CONFIGURATION_REQUIRES_REVIEW]');
+    const recovered = await defaultWechat2RssSourceGate().recoverOnStartup();
+    if (recovered) {
+      console.log(
+        '[Wechat2RssSourceGate] Recovered stale pending/cooldown state to idle on startup',
+      );
+    }
+  } catch (err) {
+    console.warn(
+      '[Wechat2RssSourceGate] Startup recovery skipped:',
+      (err as Error)?.message,
+    );
   }
+
+  await app.listen(port, host);
   let closed = false;
   app.getHttpServer().once('close', () => {
     closed = true;
-    stopSqliteSnapshotGuard();
-    stopRetention();
+    stopDailySqliteBackup();
   });
-  process.once('exit', stopSqliteSnapshotGuard);
-  process.once('exit', stopRetention);
-  // HTTP cached reads remain available while the audit finishes. Only then
-  // may the periodic owner establish its new recovery generation at this root.
+  process.once('exit', stopDailySqliteBackup);
   await startSnapshotsAfterStartupAudit(async () => {
-    if (!closed) await startSqliteSnapshotGuard();
+    if (!closed) startDailySqliteBackup();
   });
 
   console.log(`Server is running at http://${host}:${port}`);

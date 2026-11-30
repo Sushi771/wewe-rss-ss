@@ -4,6 +4,14 @@ import {
   fetchAllowedImage,
   ImageRequestBlockedError,
 } from './image-fetch';
+import {
+  isArchivedImageSrc,
+  isLocalMediaUrl,
+  readArchivedImage,
+  readArchivedImageSync,
+  readLocalMediaImage,
+  saveLocalMediaImage,
+} from './local-media-store';
 import { Wechat2RssSourceGate } from './wechat2rss-source-gate';
 import { ProviderArticle, ProviderPage } from './subscription-provider';
 
@@ -32,7 +40,7 @@ export function savedBodyMediaInput(
   for (const image of saved('img').toArray()) {
     const node = saved(image);
     const src = node.attr('src') || '';
-    if (src.startsWith('data:image/')) continue;
+    if (isArchivedImageSrc(src)) continue;
     const source = node.attr('data-src') || src;
     if (source && !sources.has(source))
       throw new Error('SAVED_BODY_IMAGE_SOURCE_CONFLICT');
@@ -59,18 +67,18 @@ export function supplementSavedBodyImages(
   ).toArray()) {
     const el = $(image);
     const src = el.attr('src') || '';
-    if (src.startsWith('data:image/')) continue;
+    if (isArchivedImageSrc(src)) continue;
     const original = el.attr('data-src') || src;
     // Unknown placeholders remain untouched and pending. They cannot prevent
     // saving successful bytes for other exact sources in the same body.
     if (!original) continue;
-    const inline = sources.get(original);
-    if (!inline) {
+    const archivedSrc = sources.get(original);
+    if (!archivedSrc) {
       if (attemptedSources.get(article)?.has(original)) continue;
       throw new Error('SAVED_BODY_IMAGE_SOURCE_CONFLICT');
     }
-    decodeInlineImage(inline);
-    el.attr('src', inline);
+    readArchivedImageSync(archivedSrc);
+    el.attr('src', archivedSrc);
     el.removeAttr('data-src');
     changed = true;
   }
@@ -154,38 +162,31 @@ export async function archiveProviderImages(
     let failed = false;
     for (const image of images) {
       const src = $(image).attr('src') || '';
-      const source = src.startsWith('data:image/')
+      const source = isArchivedImageSrc(src)
         ? src
         : $(image).attr('data-src') || src;
       attempted.add(source);
       try {
-        let inline = cached.get(source) || sharedCache.get(source);
-        if (options.verifiedImages && inline && !cached.has(source)) {
-          totalBytes += decodeInlineImage(inline).bytes.length;
+        let stored = cached.get(source) || sharedCache.get(source);
+        if (options.verifiedImages && stored && !cached.has(source)) {
+          totalBytes += (await readArchivedImage(stored)).bytes.length;
           if (totalBytes > maxArticleImageBytes)
             throw new Error('ARTICLE_IMAGES_TOO_LARGE');
         }
-        if (!inline) {
+        if (!stored) {
           const verified = options.verifiedImages?.get(source);
           if (failedSources.has(source))
             throw new Error('IMAGE_RETRY_DEFERRED');
-          if (
-            !verified &&
-            options.verifiedImages &&
-            !source.startsWith('data:')
-          )
+          const alreadyArchived = isArchivedImageSrc(source);
+          if (!verified && options.verifiedImages && !alreadyArchived)
             throw new Error('SAVED_MEDIA_SOURCE_NOT_BOUND');
           if (
             !verified &&
-            !source.startsWith('data:') &&
+            !alreadyArchived &&
             (mediaRequestBlocked || options.canFetchImage?.() === false)
           )
             throw new Error('CACHE_SYNC_NIGHT_WINDOW');
-          if (
-            !verified &&
-            !source.startsWith('data:') &&
-            options.requestGapMs
-          ) {
+          if (!verified && !alreadyArchived && options.requestGapMs) {
             const delay = options.requestGapMs - (Date.now() - lastRequest);
             if (delay > 0)
               await new Promise((resolve) => setTimeout(resolve, delay));
@@ -193,36 +194,45 @@ export async function archiveProviderImages(
           // A pause can arrive during the rate wait; recheck before the GET.
           if (
             !verified &&
-            !source.startsWith('data:') &&
+            !alreadyArchived &&
             options.canFetchImage?.() === false
           )
             throw new Error('CACHE_SYNC_NIGHT_WINDOW');
-          if (!source.startsWith('data:')) lastRequest = Date.now();
+          if (!alreadyArchived) lastRequest = Date.now();
           let imageGate: Wechat2RssSourceGate | undefined;
-          if (
-            !verified &&
-            !source.startsWith('data:') &&
-            options.imageSourceGate
-          ) {
+          if (!verified && !alreadyArchived && options.imageSourceGate) {
             try {
               imageGate = options.imageSourceGate();
             } catch {
               throw new ImageRequestBlockedError(null);
             }
           }
-          const result = verified
-            ? decodeInlineImage(verified)
-            : source.startsWith('data:')
-              ? decodeInlineImage(source)
-              : await fetchAllowedImage(source, undefined, imageGate);
-          totalBytes += result.bytes.length;
-          if (totalBytes > maxArticleImageBytes)
-            throw new Error('ARTICLE_IMAGES_TOO_LARGE');
-          inline = `data:${result.type};base64,${result.bytes.toString('base64')}`;
-          sharedCache.set(source, inline);
+          if (!verified && isLocalMediaUrl(source)) {
+            const local = await readLocalMediaImage(source);
+            totalBytes += local.bytes.length;
+            if (totalBytes > maxArticleImageBytes)
+              throw new Error('ARTICLE_IMAGES_TOO_LARGE');
+            stored = source;
+          } else {
+            const result = verified
+              ? await readArchivedImage(verified)
+              : source.startsWith('data:')
+                ? decodeInlineImage(source)
+                : await fetchAllowedImage(source, undefined, imageGate);
+            totalBytes += result.bytes.length;
+            if (totalBytes > maxArticleImageBytes)
+              throw new Error('ARTICLE_IMAGES_TOO_LARGE');
+            const saved = await saveLocalMediaImage(
+              'wechat',
+              result.bytes,
+              result.type,
+            );
+            stored = saved.url;
+          }
+          sharedCache.set(source, stored);
         }
-        cached.set(source, inline);
-        $(image).attr('src', inline);
+        cached.set(source, stored);
+        $(image).attr('src', stored);
         $(image).removeAttr('data-src');
       } catch (error) {
         failedSources.add(source);

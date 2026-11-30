@@ -6,7 +6,7 @@ import {
   RedbookMediaTransport,
 } from './redbook-response';
 import { XhsMediaError, XhsMediaLocalResponseError } from './xhs-media-error';
-import { decodeInlineImage } from './image-fetch';
+import { readArchivedImageSync } from './local-media-store';
 
 const FULL = new Set(['WB_DFT', 'CRD_WM_JPG', 'CRD_WM_WEBP', 'ND_DFT']);
 const number = (v: unknown) =>
@@ -248,7 +248,7 @@ export async function resumeXhsMedia(
     const data = await store.readVerifiedOrdinal(manifest, image.ordinal);
     if (data !== null) {
       try {
-        totalBytes += decodeInlineImage(data).bytes.length;
+        totalBytes += readArchivedImageSync(data).bytes.length;
       } catch {
         throw new XhsMediaError('XHS_MEDIA_BYTES_INVALID');
       }
@@ -272,7 +272,7 @@ export async function resumeXhsMedia(
     if (existing !== null) {
       let length: number;
       try {
-        length = decodeInlineImage(existing).bytes.length;
+        length = readArchivedImageSync(existing).bytes.length;
       } catch {
         throw new XhsMediaError('XHS_MEDIA_BYTES_INVALID');
       }

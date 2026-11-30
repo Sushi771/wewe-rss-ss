@@ -10,7 +10,7 @@ import {
 } from './article-download';
 import { buildArticleMarkdown } from './article-export';
 import { canonicalArticleUrl } from './collection/collection-format';
-import { decodeInlineImage } from './collection/image-fetch';
+import { readArchivedImageSync } from './collection/local-media-store';
 import {
   assertProviderPage,
   ProviderArticle,
@@ -64,8 +64,10 @@ export function verifiedDownloadBody(
       }
       // A visible image or CDN URL is not proof that its bytes are available.
       const source = $(image).attr('src') || '';
-      totalBytes += decodeInlineImage(source).bytes.length;
-      encodedBytes += Buffer.byteLength(source);
+      totalBytes += readArchivedImageSync(source).bytes.length;
+      encodedBytes += source.startsWith('data:')
+        ? Buffer.byteLength(source)
+        : 0;
       if (totalBytes > 20_000_000) throw unavailable();
     }
     if (Buffer.byteLength($.html(body)) - encodedBytes > 5_000_000)

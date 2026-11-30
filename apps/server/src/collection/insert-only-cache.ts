@@ -8,6 +8,7 @@ import { cacheDataChanged } from '../feeds/cache-sync-state';
 import { canonicalArticleUrl } from './collection-format';
 import { assertProviderPage, ProviderPage } from './subscription-provider';
 import { archiveProviderImages } from './archive-provider-images';
+import { isArchivedImageSrc } from './local-media-store';
 import { batchStorageLock } from './batch-storage-lock';
 import {
   recentVerifiedSqliteSnapshot,
@@ -64,7 +65,7 @@ export async function tryInsertOnlyCachedPage(
     copied.articles.some((item) =>
       load(item.contentHtml || '')('img')
         .toArray()
-        .some((img) => !img.attribs.src?.startsWith('data:')),
+        .some((img) => !isArchivedImageSrc(img.attribs.src || '')),
     )
   )
     return null;

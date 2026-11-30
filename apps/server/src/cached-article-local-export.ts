@@ -7,7 +7,12 @@ import { join } from 'node:path';
 import { TRPCError } from '@trpc/server';
 import { buildArticleMarkdown } from './article-export';
 import { cachedArticleMediaAnalysis } from './cached-article-media-analysis';
-import { decodeInlineImage, fetchAllowedImage } from './collection/image-fetch';
+import { fetchAllowedImage } from './collection/image-fetch';
+import {
+  isArchivedImageSrc,
+  localMediaExt,
+  readArchivedImage,
+} from './collection/local-media-store';
 import { ArticlePreparation } from './article-local-save';
 import { ArticleExportSource } from './article-export-source';
 import { mediaSafetyStop } from './feeds/media-safety-stop';
@@ -126,12 +131,12 @@ export function prepareCachedArticleLocalExport(
       : html('#js_content');
     for (const element of content.find('img').toArray()) {
       const src = html(element).attr('src') || '';
-      if (!src.startsWith('data:image/')) continue;
+      if (!isArchivedImageSrc(src)) continue;
       let bytes: Buffer;
       try {
-        bytes = decodeInlineImage(src, 30_000_000).bytes;
+        bytes = (await readArchivedImage(src, 30_000_000)).bytes;
       } catch {
-        // Invalid inline media stays unconfirmed on repeat saves too.
+        // Invalid archived media stays unconfirmed on repeat saves too.
         continue;
       }
       const hash = createHash('sha256')
@@ -140,7 +145,9 @@ export function prepareCachedArticleLocalExport(
         .slice(0, 32);
       const existing = images.find((name) => name.includes(`_${hash}.`));
       if (!existing) continue;
-      const ext = src.slice(11).split(';')[0];
+      const ext = src.startsWith('data:image/')
+        ? src.slice(11).split(';')[0]
+        : localMediaExt(src) || 'jpg';
       const name = `image_${createHash('md5').update(src).digest('hex')}.${/^(png|jpe?g|gif|webp)$/.test(ext) ? ext : 'jpg'}`;
       const file = join(stage, 'image', name);
       try {

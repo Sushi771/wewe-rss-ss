@@ -1,16 +1,16 @@
 import { Wechat2RssSourceGate } from './wechat2rss-source-gate';
 
 /** Only WeChat CDN images can be copied into exports or served by the image proxy. */
-const MAX_IMAGE_BYTES = 10_000_000;
+export const MAX_IMAGE_BYTES = 10_000_000;
 const PNG_END = Buffer.from('0000000049454e44ae426082', 'hex');
 
-type ImageType = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
+export type ImageType = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
 
 /** Reject obvious truncation or MIME mismatches; this is not a full image decoder. */
-function assertImageContainer(
+export function assertImageContainer(
   bytes: Buffer,
   type: string,
-  maxBytes: number,
+  maxBytes = MAX_IMAGE_BYTES,
 ): ImageType {
   if (!bytes.length || bytes.length > maxBytes)
     throw new Error('IMAGE_RESPONSE_INVALID');
@@ -186,8 +186,13 @@ export async function fetchAllowedImage(
         } catch {
           throw new ImageRequestBlockedError(null);
         }
-      } else if (!(error instanceof ImageRequestBlockedError)) {
-        throw new ImageRequestBlockedError(null);
+      } else {
+        // Release the gate on non-restriction failures (e.g. timeout/network reset)
+        // so a single transient image error cannot stall subsequent requests.
+        await sourceGate.release(token).catch(() => undefined);
+        if (!(error instanceof ImageRequestBlockedError)) {
+          throw new ImageRequestBlockedError(null);
+        }
       }
     }
     throw error;

@@ -10,6 +10,10 @@ import { canonicalArticleUrl } from './collection/collection-format';
 import { publicArticleRequestUrl } from './collection/public-album';
 import { allowedImageUrl, decodeInlineImage } from './collection/image-fetch';
 import {
+  isArchivedImageSrc,
+  readArchivedImageSync,
+} from './collection/local-media-store';
+import {
   ArticleVerification,
   articleVerificationLocation,
 } from '../../../packages/shared/src/article-verification';
@@ -548,13 +552,13 @@ export async function buildArticleDownload(
     const body = $('#js_content');
     if (!body.text().replace(/[\s\u200b-\u200d\ufeff]/gu, '') && !images.length)
       throw new ArticleDownloadError('未取得有效文章正文，未生成下载文件。');
-    // Embedded bytes bypass the remote image fetcher but share its article budget.
+    // Embedded/archived bytes bypass the remote image fetcher but share its article budget.
     let totalBytes = images.reduce((total, image) => {
       const source = $(image).attr('src')!;
       return (
         total +
-        (source.startsWith('data:')
-          ? decodeInlineImage(source).bytes.length
+        (isArchivedImageSrc(source)
+          ? readArchivedImageSync(source).bytes.length
           : 0)
       );
     }, 0);

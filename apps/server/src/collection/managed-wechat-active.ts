@@ -18,6 +18,7 @@ import {
 } from './refresh-submission-claim';
 import { saveRefreshResponseReceipt } from './refresh-response-receipt';
 import { databaseWritesAllowed } from '../startup-audit';
+import { Wechat2RssSourceGate } from './wechat2rss-source-gate';
 
 const spacing = 30_000;
 const targetSpacing = 6 * 3_600_000;
@@ -177,6 +178,7 @@ export async function managedWechatRefresh(
         (await readChannelState('wechat', database)).paused
       )
         return 'paused';
+      await new Wechat2RssSourceGate(db).recoverIfStale().catch(() => false);
       const [legacy] = await db.$queryRaw<
         Array<{ state: string; status: number | null }>
       >`

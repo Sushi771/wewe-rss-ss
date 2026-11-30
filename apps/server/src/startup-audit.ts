@@ -1,7 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { ServiceUnavailableException } from '@nestjs/common';
-import { backupSpaceMessage } from './collection/sqlite-backup-root';
-import { periodicSnapshotPublicStatus } from './collection/sqlite-snapshot-guard';
+import { dailyBackupPublicStatus } from './collection/daily-sqlite-backup';
 
 type Audit = {
   status: 'verifying' | 'ready' | 'failed';
@@ -14,6 +13,9 @@ type Audit = {
 export function startupAudit(): Audit | undefined {
   return (globalThis as any).__weweStartupAudit;
 }
+function isSpaceBudgetFailure(audit?: Audit): boolean {
+  return audit?.status === 'failed' && audit.reason === 'space-budget-exceeded';
+}
 /** Avoid startup-audit/periodic-snapshot races on the same bounded root. */
 export async function startSnapshotsAfterStartupAudit(
   startSnapshots: () => Promise<void>,
@@ -24,7 +26,8 @@ export async function startSnapshotsAfterStartupAudit(
   if (update && !(await update.waitUntilEnabled())) return false;
   const audit = startupAudit();
   audit?.start();
-  if (audit && !(await audit.ready)) return false;
+  if (audit && !(await audit.ready) && !isSpaceBudgetFailure(audit))
+    return false;
   await startSnapshots();
   return true;
 }
@@ -40,9 +43,9 @@ export function startupMessage() {
     return databaseRecovery === 'recovering'
       ? '数据库提交失败，正在收口连接；写入和媒体请求暂缓。'
       : '数据库连接恢复未通过；写入和媒体请求已暂停，请检查运行状态。';
-  if (startupAudit()?.reason === 'space-budget-exceeded')
-    return '备份空间预算不足，更新和修改已暂停，已有恢复点保留。请经确认归档或调整有限预算后重试。';
-  return startupAudit()?.status === 'failed'
+  const audit = startupAudit();
+  if (isSpaceBudgetFailure(audit)) return '';
+  return audit?.status === 'failed'
     ? '数据检查失败，更新和修改已暂停。请查看本地日志后重新启动。'
     : '正在检查已有数据，可先查看内容；检查完成后自动恢复更新和修改。';
 }
@@ -52,7 +55,10 @@ export function databaseWritesAllowed() {
   ];
   if (update && !update.writesAllowed()) return false;
   const audit = startupAudit();
-  return databaseRecovery === 'ready' && (!audit || audit.status === 'ready');
+  return (
+    databaseRecovery === 'ready' &&
+    (!audit || audit.status === 'ready' || isSpaceBudgetFailure(audit))
+  );
 }
 export function assertDatabaseWritesAllowed() {
   if (!databaseWritesAllowed())
@@ -63,7 +69,10 @@ export async function waitForStartupAudit() {
     Symbol.for('wewe.installed-startup-gate.v1')
   ];
   if (update && !(await update.waitUntilEnabled())) return false;
-  return startupAudit()?.ready ?? true;
+  const audit = startupAudit();
+  if (!audit) return true;
+  const ok = await audit.ready;
+  return ok || isSpaceBudgetFailure(audit);
 }
 export function startupAuditHttpGuard(
   req: Request,
@@ -72,15 +81,16 @@ export function startupAuditHttpGuard(
 ) {
   if (req.path === '/startup-status' && req.method === 'GET') {
     const audit = startupAudit();
+    const effectiveStatus = isSpaceBudgetFailure(audit)
+      ? 'ready'
+      : (audit?.status ?? 'ready');
     res.setHeader('Cache-Control', 'no-store');
     return res.json({
-      status: audit?.status ?? 'ready',
+      status: effectiveStatus,
       writesAllowed: databaseWritesAllowed(),
       databaseRecovery,
-      periodicBackup: periodicSnapshotPublicStatus(),
-      message: databaseWritesAllowed()
-        ? backupSpaceMessage()
-        : startupMessage(),
+      periodicBackup: dailyBackupPublicStatus(),
+      message: databaseWritesAllowed() ? '' : startupMessage(),
     });
   }
   // tRPC checks procedure type itself (reads can be batched as POST).

@@ -15,6 +15,7 @@ import {
   xhsPageLedger,
   XhsNormalizedCandidate,
 } from './xiaohongshu-contract';
+import { saveLocalMediaImageSync } from './local-media-store';
 import { createVerifiedSqliteBackup } from './sqlite-backup';
 import {
   assertIncrementalTransaction,
@@ -994,14 +995,14 @@ export class XiaohongshuService {
                     .map((p) => '<p>' + escape(p) + '</p>')
                     .join('') +
                   d.images
-                    .map(
-                      (i) =>
-                        '<img src="data:' +
-                        i.type +
-                        ';base64,' +
-                        i.bytes.toString('base64') +
-                        '">',
-                    )
+                    .map((i) => {
+                      const saved = saveLocalMediaImageSync(
+                        'xhs',
+                        i.bytes,
+                        i.type,
+                      );
+                      return `<img src="${saved.url}">`;
+                    })
                     .join('') +
                   // The shared video contract allows a real complete video with
                   // no caption/cover. Mark this local-only structural placeholder;

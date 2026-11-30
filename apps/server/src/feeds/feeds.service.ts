@@ -27,6 +27,7 @@ import { minify } from 'html-minifier';
 import { LRUCache } from 'lru-cache';
 import pMap from '@cjs-exporter/p-map';
 import { BODY_UNAVAILABLE_MESSAGE } from '../collection/article-page';
+import { rewriteLocalMediaUrlsForOrigin } from '../collection/local-media-store';
 import {
   ActiveRefreshScheduler,
   activeRefreshScheduleEnabled,
@@ -431,6 +432,9 @@ export class FeedsService implements OnApplicationBootstrap, OnModuleDestroy {
           item.contentHtml,
           item.lastBodyStatus,
         );
+        if (content && originUrl) {
+          content = rewriteLocalMediaUrlsForOrigin(content, originUrl);
+        }
       }
 
       feed.addItem({

@@ -11,6 +11,7 @@ export interface XhsSessionVault {
   policy?(): Promise<{ autoRestore: boolean; needsReconnect: boolean }>;
   configureRestore?(enabled: boolean): Promise<void>;
   markExpired?(): Promise<void>;
+  clearNeedsReconnect?(): Promise<void>;
 }
 export function checkedXhsCookies(raw: unknown): XhsSessionCookies {
   if (
@@ -48,7 +49,7 @@ try {
   $inputText=[Console]::In.ReadToEnd()
   if([Text.Encoding]::UTF8.GetByteCount($inputText) -gt 24000){throw 'input'}
   $request=$inputText|ConvertFrom-Json
-  if(@('status','store','replace','load','disconnect','policy','configureRestore','markExpired') -notcontains $request.action){throw 'action'}
+  if(@('status','store','replace','load','disconnect','policy','configureRestore','markExpired','clearNeedsReconnect') -notcontains $request.action){throw 'action'}
   $target=[IO.Path]::GetFullPath([string]$request.path)
   if(![IO.Path]::IsPathRooted($target) -or [IO.Path]::GetFileName($target) -cne 'session.dpapi'){throw 'path'}
   $directory=[IO.Path]::GetDirectoryName($target)
@@ -89,10 +90,13 @@ try {
   if($request.action -eq 'policy'){
     [Console]::Out.Write(($policy|ConvertTo-Json -Compress));exit 0
   }
-  if($request.action -eq 'configureRestore' -or $request.action -eq 'markExpired'){
+  if($request.action -eq 'configureRestore' -or $request.action -eq 'markExpired' -or $request.action -eq 'clearNeedsReconnect'){
     if($request.action -eq 'configureRestore'){
       if(!($request.autoRestore -is [bool])){throw 'policy'}
       $policy.autoRestore=$request.autoRestore
+    }elseif($request.action -eq 'clearNeedsReconnect'){
+      if(!(Test-Path -LiteralPath $policyPath -PathType Leaf)){[Console]::Out.Write('{}');exit 0}
+      $policy.needsReconnect=$false
     }else{
       if(!(Test-Path -LiteralPath $target -PathType Leaf)){[Console]::Out.Write('{}');exit 0}
       $policy.needsReconnect=$true
@@ -114,21 +118,17 @@ try {
   }
   $entropy=[Text.Encoding]::UTF8.GetBytes('WeWe-RSS/xhs-subscription-session/v1')
   if($request.action -eq 'store' -or $request.action -eq 'replace'){
-    if($request.action -eq 'store' -and (Test-Path -LiteralPath $target)){throw 'exists'}
     $payload=$request.payload
     if($payload.version -ne 1 -or $payload.binding -cne 'xhs-subscription'){throw 'binding'}
     foreach($name in @('a1','web_session')){if(!($payload.cookies.$name -is [string]) -or !$payload.cookies.$name -or $payload.cookies.$name.Length -gt 8192 -or $payload.cookies.$name -match '[;\s\x00-\x1f\x7f]'){throw 'cookies'}}
     Set-PrivateDirectory
     $plain=[Text.Encoding]::UTF8.GetBytes(($payload|ConvertTo-Json -Depth 5 -Compress))
     $encrypted=[Security.Cryptography.ProtectedData]::Protect($plain,$entropy,[Security.Cryptography.DataProtectionScope]::CurrentUser)
-    if($request.action -eq 'replace'){$temporary=[IO.Path]::Combine($directory,([Guid]::NewGuid().ToString('N')+'.dpapi.tmp'));$writeTarget=$temporary}else{$writeTarget=$target}
-    $file=[IO.File]::Open($writeTarget,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-    if($request.action -eq 'store'){$created=$true}
+    $temporary=[IO.Path]::Combine($directory,([Guid]::NewGuid().ToString('N')+'.dpapi.tmp'))
+    $file=[IO.File]::Open($temporary,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
     try {$file.Write($encrypted,0,$encrypted.Length);$file.Flush($true)} finally {$file.Dispose()}
-    if($request.action -eq 'replace'){
-      if(Test-Path -LiteralPath $target){[IO.File]::Replace($temporary,$target,[NullString]::Value)}else{[IO.File]::Move($temporary,$target)}
-      $temporary=$null
-    }
+    if(Test-Path -LiteralPath $target){[IO.File]::Replace($temporary,$target,[NullString]::Value)}else{[IO.File]::Move($temporary,$target)}
+    $temporary=$null
     if(Test-Path -LiteralPath $policyPath){$policy.needsReconnect=$false;Write-Policy}
     $created=$false
     [Console]::Out.Write('{}')
@@ -160,7 +160,8 @@ export type XhsVaultAction =
   | 'disconnect'
   | 'policy'
   | 'configureRestore'
-  | 'markExpired';
+  | 'markExpired'
+  | 'clearNeedsReconnect';
 export type XhsVaultCall = (
   action: XhsVaultAction,
   file: string,
@@ -317,6 +318,9 @@ export class XhsDpapiSessionVault implements XhsSessionVault {
   }
   async markExpired() {
     await this.call('markExpired', this.file);
+  }
+  async clearNeedsReconnect() {
+    await this.call('clearNeedsReconnect', this.file);
   }
   async load() {
     const raw = await this.call('load', this.file);

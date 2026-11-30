@@ -155,8 +155,16 @@ export class Wechat2RssProvider implements SubscriptionProvider {
             context.closing = true;
             await context.pending?.catch(() => undefined);
             await context.inFlightDone;
-            if (context.token && context.restriction)
-              await this.sourceGate.finish(context.token, context.restriction);
+            if (context.token) {
+              if (context.restriction)
+                await this.sourceGate
+                  .finish(context.token, context.restriction)
+                  .catch(() => undefined);
+              else
+                await this.sourceGate
+                  .release(context.token)
+                  .catch(() => undefined);
+            }
             throw error;
           }
         },

@@ -1,6 +1,10 @@
 import { load } from 'cheerio';
 import { createHash } from 'node:crypto';
-import { allowedImageUrl, decodeInlineImage } from './collection/image-fetch';
+import { allowedImageUrl } from './collection/image-fetch';
+import {
+  isArchivedImageSrc,
+  readArchivedImageSync,
+} from './collection/local-media-store';
 
 type Analysis = {
   sourcePrefixes: readonly string[];
@@ -47,9 +51,8 @@ export function cachedArticleMediaAnalysis(article: {
   for (const element of content.find('img').toArray()) {
     const src = html(element).attr('src') || '';
     const dataSrc = html(element).attr('data-src') || '';
-    const source = src.startsWith('data:') ? src : dataSrc || src;
-    canReuseLegacyImages &&=
-      src.startsWith('data:image/') || (!src && !dataSrc);
+    const source = isArchivedImageSrc(src) ? src : dataSrc || src;
+    canReuseLegacyImages &&= isArchivedImageSrc(src) || (!src && !dataSrc);
     if (!source.trim()) {
       unconfirmed = true;
       continue;
@@ -58,7 +61,7 @@ export function cachedArticleMediaAnalysis(article: {
     // Match the old uncertainty predicate's short circuit once pending/invalid.
     if (unconfirmed) continue;
     try {
-      if (source.startsWith('data:')) decodeInlineImage(source);
+      if (isArchivedImageSrc(source)) readArchivedImageSync(source);
       else allowedImageUrl(source);
     } catch {
       unconfirmed = true;

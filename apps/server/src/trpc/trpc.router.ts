@@ -32,6 +32,7 @@ import { findArticleListRows } from '../article-list-page';
 import { savedMediaIds } from '../collection/saved-media-writeback';
 import { articleListWhere, articleListOrder } from '../article-list-filter';
 import { Wechat2RssAccounts } from '../wechat2rss-account';
+import { defaultWechat2RssSourceGate } from '../collection/wechat2rss-source-gate';
 import { INestApplication, Injectable, Logger, Optional } from '@nestjs/common';
 import { XiaohongshuService } from '../collection/xiaohongshu.service';
 import { XhsSubscriptionService } from '../collection/xhs-subscription.service';
@@ -681,6 +682,12 @@ export class TrpcRouter {
       .mutation(({ input }) => this.wechat2RssAccounts.close(input.sessionId)),
     wechat2rssStatus: this.trpcService.protectedProcedure.query(() =>
       this.trpcService.wechat2rssStatus(),
+    ),
+    wechat2rssGateStatus: this.trpcService.protectedProcedure.query(() =>
+      defaultWechat2RssSourceGate().status(),
+    ),
+    wechat2rssResetGate: this.trpcService.protectedProcedure.mutation(() =>
+      defaultWechat2RssSourceGate().reset(),
     ),
     manualRefreshOptions: this.legacyAccountProcedure
       .input(z.object({ accountId: z.string().regex(/^\d+$/) }))
@@ -1803,6 +1810,16 @@ export class TrpcRouter {
       ({ ctx }) => {
         this.requireLocalXhsConnection(ctx);
         return this.xhsRuntime!.disconnectSession();
+      },
+    ),
+    sourceRiskStatus: this.trpcService.protectedProcedure.query(({ ctx }) => {
+      this.requireLocalXhsConnection(ctx, true);
+      return this.xhsRuntime!.sourceRiskStatus();
+    }),
+    resetSourceRisk: this.trpcService.protectedProcedure.mutation(
+      async ({ ctx }) => {
+        this.requireLocalXhsConnection(ctx);
+        return this.xhsRuntime!.resetSourceRisk();
       },
     ),
     sourceRequestBudget: this.trpcService.protectedProcedure

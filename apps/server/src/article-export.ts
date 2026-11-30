@@ -14,6 +14,13 @@ import {
   fetchAllowedImage,
   ImageRequestBlockedError,
 } from './collection/image-fetch';
+import {
+  isArchivedImageSrc,
+  isLocalMediaUrl,
+  localMediaExt,
+  readArchivedImageSync,
+  readLocalMediaImage,
+} from './collection/local-media-store';
 import { metricsMarkdown } from './collection/collection-format';
 import { TRPCError } from '@trpc/server';
 import { Article } from '@prisma/client';
@@ -44,12 +51,12 @@ function mediaUnconfirmedInDocument(
       .toArray()
       .some((img) => {
         const src = $(img).attr('src') || '';
-        const source = src.startsWith('data:')
+        const source = isArchivedImageSrc(src)
           ? src
           : $(img).attr('data-src') || src;
         if (!source.trim()) return true;
         try {
-          if (source.startsWith('data:')) decodeInlineImage(source);
+          if (isArchivedImageSrc(source)) readArchivedImageSync(source);
           else allowedImageUrl(source);
           return false;
         } catch {
@@ -233,14 +240,16 @@ export async function buildArticleMarkdown(
       async (img) => {
         const $img = $(img);
         const src = $img.attr('src') || '';
-        // An archived data URI takes precedence over an old remote lazy-load URL.
-        const dataSrc = src.startsWith('data:')
+        // An archived local media path or data URI takes precedence over an old remote lazy-load URL.
+        const dataSrc = isArchivedImageSrc(src)
           ? src
           : $img.attr('data-src') || src;
         if (dataSrc) {
           let ext = 'jpg';
           if (dataSrc.startsWith('data:image/'))
             ext = dataSrc.slice(11).split(';')[0];
+          else if (isLocalMediaUrl(dataSrc))
+            ext = localMediaExt(dataSrc) || 'jpg';
           else {
             try {
               const imageUrl = new URL(dataSrc);
@@ -262,36 +271,50 @@ export async function buildArticleMarkdown(
             download = (async () => {
               // Validation failures are unknown media, not an HTTP failure.
               let inline: ReturnType<typeof decodeInlineImage> | undefined;
+              let localSourceFile: string | undefined;
               try {
                 if (dataSrc.startsWith('data:'))
                   inline = decodeInlineImage(
                     dataSrc,
                     allowPartialImages ? 30_000_000 : undefined,
                   );
-                else allowedImageUrl(dataSrc);
+                else if (isLocalMediaUrl(dataSrc)) {
+                  const localMedia = await readLocalMediaImage(
+                    dataSrc,
+                    allowPartialImages ? 30_000_000 : undefined,
+                  );
+                  inline = { bytes: localMedia.bytes, type: localMedia.type };
+                  localSourceFile = localMedia.filePath;
+                } else allowedImageUrl(dataSrc);
               } catch {
                 mediaComplete = false;
                 return false;
               }
               if (!fs.existsSync(localPath)) {
-                let image: { bytes: Buffer; type: string } | undefined = inline;
-                if (!image) {
-                  try {
-                    if (mediaBlocked) throw new ImageRequestBlockedError(null);
-                    image = await imageFetcher(dataSrc);
-                  } catch (error) {
-                    if (error instanceof ImageRequestBlockedError)
-                      mediaBlocked = true;
-                    // Strict single-download callers must retain their error
-                    // provenance and must not publish a partial success bundle.
-                    if (!allowPartialImages && !mediaUnconfirmed) throw error;
-                    mediaComplete = false;
-                    missingSources.add(dataSrc);
-                    return false;
+                if (localSourceFile) {
+                  await fs.promises.copyFile(localSourceFile, localPath);
+                } else {
+                  let image: { bytes: Buffer; type: string } | undefined =
+                    inline;
+                  if (!image) {
+                    try {
+                      if (mediaBlocked)
+                        throw new ImageRequestBlockedError(null);
+                      image = await imageFetcher(dataSrc);
+                    } catch (error) {
+                      if (error instanceof ImageRequestBlockedError)
+                        mediaBlocked = true;
+                      // Strict single-download callers must retain their error
+                      // provenance and must not publish a partial success bundle.
+                      if (!allowPartialImages && !mediaUnconfirmed) throw error;
+                      mediaComplete = false;
+                      missingSources.add(dataSrc);
+                      return false;
+                    }
                   }
+                  // Disk failures remain errors; they are not missing remote media.
+                  await fs.promises.writeFile(localPath, image.bytes);
                 }
-                // Disk failures remain errors; they are not missing remote media.
-                await fs.promises.writeFile(localPath, image.bytes);
               }
               if (limits) {
                 totalImageBytes += (await fs.promises.stat(localPath)).size;
@@ -314,11 +337,12 @@ export async function buildArticleMarkdown(
       { concurrency: limits || allowPartialImages ? 1 : 5 },
     );
   } else {
-    // For browser export, we use proxy URLs
+    // For browser export, we use local media URLs directly or proxy remote CDN URLs
+    const origin = serverHost ? serverHost.replace(/\/+$/, '') : '';
     contentEl.find('img').each((_, img) => {
       const $img = $(img);
       const src = $img.attr('src') || '';
-      const dataSrc = src.startsWith('data:')
+      const dataSrc = isArchivedImageSrc(src)
         ? src
         : $img.attr('data-src') || src;
       if (dataSrc) {
@@ -326,6 +350,9 @@ export async function buildArticleMarkdown(
           if (dataSrc.startsWith('data:')) {
             decodeInlineImage(dataSrc);
             $img.attr('src', dataSrc);
+          } else if (isLocalMediaUrl(dataSrc)) {
+            readArchivedImageSync(dataSrc);
+            $img.attr('src', origin ? `${origin}${dataSrc}` : dataSrc);
           } else {
             allowedImageUrl(dataSrc);
             $img.attr(
