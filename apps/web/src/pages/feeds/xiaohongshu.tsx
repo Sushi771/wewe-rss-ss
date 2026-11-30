@@ -96,7 +96,6 @@ import {
   type PersistentCreatorBatch,
   parsePersistentCreatorBatch,
   parseOptionalPersistentCreatorBatch,
-  refreshCreatorWithReceipt,
 } from '@web/utils/xiaohongshu-refresh';
 
 type SaveSettings = { directory: string; askEveryTime: boolean };
@@ -277,7 +276,6 @@ export default function Xiaohongshu() {
   const [message, setMessage] = useState('');
   const [operationError, setOperationError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [batch, setBatch] = useState<PersistentCreatorBatch | null>(null);
   const [batchChecked, setBatchChecked] = useState(false);
@@ -494,11 +492,7 @@ export default function Xiaohongshu() {
     },
     [],
   );
-  const refreshOperation = useRef<{ id: string; operationId: string } | null>(
-    null,
-  );
   const stopRequested = useRef(false);
-  const receipts = useRef<Record<string, string>>({});
   useEffect(() => {
     let current = true;
     void localApi<SaveSettings>('/settings')
@@ -587,8 +581,6 @@ export default function Xiaohongshu() {
     selectableNotes.every((note) => selectedIds.has(note.id));
   const edit = trpc.xiaohongshu.edit.useMutation();
   const remove = trpc.xiaohongshu.remove.useMutation();
-  const refresh = trpc.xiaohongshu.legacyRefresh.useMutation();
-  const stopRefresh = trpc.xiaohongshu.stopRefresh.useMutation();
   const createBatch = trpc.xiaohongshu.createRefreshBatch.useMutation();
   const advanceBatch = trpc.xiaohongshu.advanceRefreshBatch.useMutation();
   const stopBatch = trpc.xiaohongshu.stopRefreshBatch.useMutation();
@@ -894,36 +886,6 @@ export default function Xiaohongshu() {
     });
     startTask(receipt, 'list', 0, true);
   };
-  const refreshCreatorLegacy = async (id: string) => {
-    try {
-      const result = await refreshCreatorWithReceipt(
-        id,
-        window.localStorage,
-        () => crypto.randomUUID(),
-        (operationId) => refresh.mutateAsync({ id, operationId }),
-        (operationId) =>
-          utils.xiaohongshu.refreshStatus.fetch({ id, operationId }),
-        (operationId) => {
-          refreshOperation.current = { id, operationId };
-          setRefreshing(true);
-        },
-      );
-      const name =
-        creators.data?.items.find((creator) => creator.id === id)
-          ?.displayName || '已选博主';
-      receipts.current[id] =
-        name + '：' + result.message + ' 新增完整缓存笔记：' + result.added;
-      await Promise.all([
-        utils.xiaohongshu.list.invalidate(),
-        utils.xiaohongshu.notes.invalidate(),
-      ]);
-      setMessage(receipts.current[id]);
-      return result;
-    } finally {
-      refreshOperation.current = null;
-      setRefreshing(false);
-    }
-  };
   const handleStopRefresh = async () => {
     const currentBatch = batchRef.current;
     if (currentBatch && ['running', 'paused'].includes(currentBatch.state)) {
@@ -943,23 +905,6 @@ export default function Xiaohongshu() {
       } finally {
         setStopping(false);
       }
-      return;
-    }
-    const operation = refreshOperation.current;
-    if (!operation || stopping) return;
-    stopRequested.current = true;
-    setStopping(true);
-    try {
-      const result = await stopRefresh.mutateAsync(operation);
-      setMessage(
-        result.stopped
-          ? '已记录停止；已发出的请求可能仍在结束，未确认的回执将保留。'
-          : '停止尚未确认，未决回执保留；不会继续下一个博主。',
-      );
-    } catch {
-      setMessage('停止未确认，未决回执保留；不会继续下一个博主。');
-    } finally {
-      setStopping(false);
     }
   };
   const handleScopedUpdate = (scope: 'all' | 'selected') => {
@@ -2030,7 +1975,7 @@ export default function Xiaohongshu() {
               onPress={() =>
                 run(async () => {
                   stopRequested.current = false;
-                  if (current) await refreshCreatorLegacy(current.id);
+                  if (current) await updateCreator(current.id, 'recent');
                 })
               }
             >
@@ -2056,7 +2001,7 @@ export default function Xiaohongshu() {
                 <XhsBatchLocalCancellation
                   key={batch.id}
                   batchId={batch.id}
-                  disabled={busy || refreshing || stopping}
+                  disabled={busy || stopping}
                   creatorNames={Object.fromEntries(
                     (creators.data?.items || []).map((creator) => [
                       creator.id,
@@ -2123,9 +2068,9 @@ export default function Xiaohongshu() {
               size="sm"
               color="warning"
               isDisabled={
-                (!refreshing && !batch) ||
+                !batch ||
                 stopping ||
-                (!!batch && !['running', 'paused'].includes(batch.state))
+                !['running', 'paused'].includes(batch.state)
               }
               onPress={handleStopRefresh}
             >

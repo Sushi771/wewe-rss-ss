@@ -7,7 +7,6 @@ import { Agent } from 'node:https';
 import { isIP } from 'node:net';
 import { articleContentHtml, articleIdentity } from './collection/article-page';
 import { canonicalArticleUrl } from './collection/collection-format';
-import { publicArticleRequestUrl } from './collection/public-album';
 import { allowedImageUrl, decodeInlineImage } from './collection/image-fetch';
 import {
   isArchivedImageSrc,
@@ -50,6 +49,20 @@ export class ArticleDownloadError extends Error {
         enumerable: false,
       });
   }
+}
+
+function publicArticleRequestUrl(raw: string) {
+  const decoded = load('<span></span>')('span').html(raw).text();
+  const original = new URL(decoded);
+  const identity = canonicalArticleUrl(raw);
+  if (original.pathname !== '/s') throw new Error('原文路径无效');
+  const request = new URL(identity.url);
+  const chksm = original.searchParams.get('chksm');
+  if (chksm) {
+    if (!/^[a-fA-F0-9]{16,128}$/.test(chksm)) throw new Error('原文签名无效');
+    request.searchParams.set('chksm', chksm);
+  }
+  return request.toString();
 }
 
 export function downloadArticleUrl(raw: unknown): string {

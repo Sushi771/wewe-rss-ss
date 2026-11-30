@@ -135,7 +135,7 @@ export function assertProviderPage(
 }
 
 export interface SubscriptionProvider {
-  readonly id: 'wechat2rss' | 'public-album';
+  readonly id: 'wechat2rss';
   addSubscription(articleUrl: string): Promise<{
     feedId: string;
     name: string;

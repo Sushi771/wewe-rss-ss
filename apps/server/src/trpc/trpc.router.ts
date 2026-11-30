@@ -55,7 +55,6 @@ import {
   articleFilterSchema,
   orderedArticleDates,
   FeedSchemas,
-  PlatformSchemas,
 } from '@wewe-rss/shared';
 import { TrpcService } from '@server/trpc/trpc.service';
 import * as trpcExpress from '@trpc/server/adapters/express';
@@ -65,7 +64,6 @@ import { ConfigService } from '@nestjs/config';
 import { ConfigurationType } from '@server/configuration';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { WereadService } from '@server/weread/weread.service';
 import { CollectionService } from '../collection/collection.service';
 import { createVerifiedSqliteBackup } from '../collection/sqlite-backup';
 import { resolveCollectionRoute } from '../collection/collection-channel';
@@ -76,55 +74,10 @@ import {
   readBodyRetryResult,
 } from '../collection/article-body-retry';
 import {
-  canonicalArticleUrl,
   csvCell,
   metricLabels,
   Metrics,
 } from '../collection/collection-format';
-import { scanOwnerCandidates } from '../collection/owner-candidate-scan';
-import {
-  readOwnerVerificationStatus,
-  readOwnerAccountAccess,
-} from '../collection/owner-verification-status';
-import {
-  ownerConfigFile,
-  previewManualWereadBinding,
-  confirmManualWereadBinding,
-  nativeAccountLoginAt,
-  nativeAccountProfile,
-} from '../collection/owner-weread-binding';
-
-const searchCandidateSnapshotSchema = z.object({
-  mpId: z
-    .string()
-    .regex(/^MP_WXS_\d{5,15}$/)
-    .optional(),
-  result: z.object({
-    candidates: z
-      .array(
-        z.object({
-          id: z.string().regex(/^WX_\d{5,15}_\d{1,20}_[1-9]\d{0,3}$/),
-          mpId: z.string().regex(/^MP_WXS_\d{5,15}$/),
-          url: z.string().max(2000),
-          title: z.string().trim().min(1).max(1000),
-          indexTimestamp: z
-            .number()
-            .int()
-            .positive()
-            .max(4102444800)
-            .nullable(),
-        }),
-      )
-      .max(500),
-    pages: z.number().int().min(0).max(5),
-    requests: z.number().int().min(0).max(5),
-    capturedAt: z.string().datetime({ offset: true }),
-    truncated: z.boolean(),
-    termination: z.enum(['upstream_exhausted', 'page_budget', 'repeated_page']),
-    coverage: z.literal('search-results'),
-    complete: z.boolean(),
-  }),
-});
 
 export function isLocalXhsStatusRequest(input: {
   method: string;
@@ -194,7 +147,6 @@ export class TrpcRouter {
     private readonly trpcService: TrpcService,
     private readonly prismaService: PrismaService,
     private readonly configService: ConfigService,
-    private readonly wereadService: WereadService,
     private readonly collectionService: CollectionService,
     @Optional() private readonly xiaohongshuService?: XiaohongshuService,
     @Optional() private readonly xhsSubscriptions?: XhsSubscriptionService,
@@ -247,80 +199,6 @@ export class TrpcRouter {
   }
 
   private readonly logger = new Logger(this.constructor.name);
-
-  /** Read only an explicitly bound private snapshot; never return its request parameters or paths. */
-  private async readSearchCandidateSnapshot(mpId: string) {
-    const boundFeedId = process.env.OWNER_SEARCH_CANDIDATE_FEED_ID;
-    const snapshotFile = process.env.OWNER_SEARCH_CANDIDATE_SNAPSHOT_FILE;
-    if (mpId !== boundFeedId || !snapshotFile) return null;
-    try {
-      if (!path.isAbsolute(snapshotFile)) throw new Error();
-      const stat = await fs.promises.lstat(snapshotFile);
-      if (!stat.isFile() || stat.size > 2 * 1024 * 1024) throw new Error();
-      const raw = await fs.promises.readFile(snapshotFile);
-      if (raw.length > 2 * 1024 * 1024) throw new Error();
-      const snapshot = searchCandidateSnapshotSchema.parse(
-        JSON.parse(raw.toString('utf8')),
-      );
-      const { result } = snapshot;
-      if (
-        (snapshot.mpId && snapshot.mpId !== mpId) ||
-        (!result.candidates.length && snapshot.mpId !== mpId)
-      )
-        throw new Error();
-      const identities = new Set<string>();
-      const expectedBiz = Buffer.from(mpId.slice('MP_WXS_'.length)).toString(
-        'base64',
-      );
-      const candidates = result.candidates.map((candidate) => {
-        const url = new URL(candidate.url);
-        if (
-          candidate.mpId !== mpId ||
-          url.protocol !== 'https:' ||
-          /[\s\\\x00-\x1f\x7f]/.test(candidate.url) ||
-          url.hash ||
-          ['__biz', 'mid', 'idx', 'sn'].some(
-            (key) => url.searchParams.getAll(key).length !== 1,
-          ) ||
-          url.searchParams.get('__biz') !== expectedBiz ||
-          !/^[a-fA-F0-9]{4,64}$/.test(url.searchParams.get('sn') || '')
-        )
-          throw new Error();
-        const identity = canonicalArticleUrl(candidate.url);
-        if (
-          identity.id !== candidate.id ||
-          identity.mpId !== mpId ||
-          identities.has(candidate.id)
-        )
-          throw new Error();
-        identities.add(candidate.id);
-        return {
-          id: candidate.id,
-          mpId,
-          title: candidate.title,
-          url: identity.url,
-          indexTimestamp: candidate.indexTimestamp,
-        };
-      });
-      return {
-        mpId,
-        candidates,
-        capturedAt: result.capturedAt,
-        pages: result.pages,
-        requests: result.requests,
-        truncated: result.truncated,
-        termination: result.termination,
-        coverage: 'search-results' as const,
-        // Exhausting a search cursor does not prove a complete account list.
-        complete: false as const,
-      };
-    } catch {
-      throw new TRPCError({
-        code: 'PRECONDITION_FAILED',
-        message: '搜索候选快照不可用，请检查服务器私有配置或重新核验快照。',
-      });
-    }
-  }
 
   /** Stage one feed for an authenticated browser ZIP download. Never write to OBSIDIAN_PATH. */
   async buildOfflineFeedDirectory(
@@ -512,45 +390,6 @@ export class TrpcRouter {
   }
 
   collectionRouter = this.trpcService.router({
-    verificationStatus: this.trpcService.protectedProcedure.query(
-      async ({ ctx }) => {
-        if (!(ctx as any).isLocal)
-          throw new TRPCError({
-            code: 'FORBIDDEN',
-            message: '官方验证状态只能在服务器本机查看。',
-          });
-        const feeds = await this.prismaService.feed.findMany({
-          select: { id: true, mpName: true, collectionChannel: true },
-        });
-        return readOwnerVerificationStatus(
-          process.env.OWNER_SEARCH_CONFIG_FILE,
-          feeds,
-          async (id) => {
-            const nativeLoginAt = await nativeAccountLoginAt(id);
-            const profile = await nativeAccountProfile(id, nativeLoginAt);
-            return { name: profile?.name || null, nativeLoginAt };
-          },
-        );
-      },
-    ),
-    collectPublicAlbums: this.trpcService.protectedProcedure
-      .input(
-        z.object({
-          mpId: z.string().regex(/^MP_WXS_\d{5,15}$/),
-          albumIds: z
-            .array(z.string().regex(/^\d{10,30}$/))
-            .min(1)
-            .max(10),
-        }),
-      )
-      .mutation(async ({ input, ctx }) => {
-        if (!(ctx as any).isLocal)
-          throw new TRPCError({
-            code: 'FORBIDDEN',
-            message: '公开合集绑定只能在服务器本机操作',
-          });
-        return this.trpcService.collectPublicAlbums(input);
-      }),
     preview: this.trpcService.protectedProcedure
       .input(
         z.object({
@@ -689,141 +528,9 @@ export class TrpcRouter {
     wechat2rssResetGate: this.trpcService.protectedProcedure.mutation(() =>
       defaultWechat2RssSourceGate().reset(),
     ),
-    manualRefreshOptions: this.legacyAccountProcedure
-      .input(z.object({ accountId: z.string().regex(/^\d+$/) }))
-      .query(async ({ input, ctx }) => {
-        if (!(ctx as any).isLocal)
-          throw new TRPCError({
-            code: 'FORBIDDEN',
-            message: '手动更新账号连接只能在服务器本机操作。',
-          });
-        try {
-          const account = await this.prismaService.account.findUniqueOrThrow({
-            where: { id: input.accountId },
-          });
-          const config = JSON.parse(
-            await fs.promises.readFile(ownerConfigFile(), 'utf8'),
-          );
-          const feeds = await this.prismaService.feed.findMany({
-            orderBy: [{ order: 'asc' }, { createdAt: 'asc' }],
-          });
-          const options = await Promise.all(
-            feeds.map(async (feed) => {
-              // Show every saved subscription. An absent private source or an
-              // existing different channel must remain an explicit disabled
-              // choice, never an automatic account/channel switch.
-              const configured = !!config.feeds?.[feed.id];
-              if (
-                !configured ||
-                feed.collectionChannel !== 'owner-weread-latest'
-              )
-                return {
-                  mpId: feed.id,
-                  name: feed.mpName,
-                  revision: '',
-                  ready: false,
-                  connected: false,
-                  connectedAt: null,
-                  refreshRequired: false,
-                  configured,
-                  reason: configured
-                    ? 'different-channel'
-                    : 'source-unconfigured',
-                  message: configured
-                    ? '该订阅使用其他更新通道；需先明确选择手动读书来源，当前通道保持不变。'
-                    : '该订阅尚未配置手动读书来源；账号登录不会自动绑定，也不会批量取文。',
-                };
-              const preview = await previewManualWereadBinding(
-                account,
-                feed.id,
-              );
-              let refreshAfterConnection = false;
-              try {
-                const result = JSON.parse(feed.lastCollectionResult || 'null');
-                refreshAfterConnection =
-                  preview.connected &&
-                  result?.source === 'owner-weread-latest' &&
-                  Number.isSafeInteger(result.attemptedAt) &&
-                  // Whole-second legacy receipts cannot prove ordering inside
-                  // the connection's fractional second. Keep that case pending.
-                  result.attemptedAt * 1000 >= Date.parse(preview.connectedAt!);
-              } catch {
-                // A malformed/old receipt cannot claim the new login refreshed.
-              }
-              return {
-                ...preview,
-                name: feed.mpName,
-                configured,
-                reason: preview.ready ? null : 'session-unavailable',
-                refreshRequired: preview.connected && !refreshAfterConnection,
-                ...(preview.connected && !refreshAfterConnection
-                  ? {
-                      message:
-                        '已连接此账号，尚无连接后的取文结果。请在该公众号页使用“更新本号”；连接确认仅保存授权。',
-                    }
-                  : {}),
-              };
-            }),
-          );
-          const profile = await nativeAccountProfile(
-            account.id,
-            await nativeAccountLoginAt(account.id),
-          );
-          return {
-            accountLabel:
-              profile?.name ||
-              (!account.name || account.name === `WeRead_${account.id}`
-                ? '昵称未读取'
-                : `保存名称：${account.name}`),
-            options,
-          };
-        } catch {
-          throw new TRPCError({
-            code: 'PRECONDITION_FAILED',
-            message: '无法预览手动更新连接，请检查私有配置和正常Web登录。',
-          });
-        }
-      }),
-    connectManualRefresh: this.legacyAccountProcedure
-      .input(
-        z.object({
-          accountId: z.string().regex(/^\d+$/),
-          mpId: z.string().regex(/^MP_WXS_\d{5,15}$/),
-          revision: z.string().regex(/^[a-f0-9]{64}$/),
-          confirm: z.literal(true),
-        }),
-      )
-      .mutation(async ({ input, ctx }) => {
-        if (!(ctx as any).isLocal)
-          throw new TRPCError({
-            code: 'FORBIDDEN',
-            message: '手动更新账号连接只能在服务器本机操作。',
-          });
-        try {
-          const account = await this.prismaService.account.findUniqueOrThrow({
-            where: { id: input.accountId },
-          });
-          const feed = await this.prismaService.feed.findUniqueOrThrow({
-            where: { id: input.mpId },
-          });
-          if (feed.collectionChannel !== 'owner-weread-latest')
-            throw new Error('INVALID_CHANNEL');
-          return await confirmManualWereadBinding(
-            account,
-            input.mpId,
-            input.revision,
-          );
-        } catch {
-          throw new TRPCError({
-            code: 'PRECONDITION_FAILED',
-            message:
-              '连接未完成：请重新预览并核对正常Web登录、停止或正在更新状态；未发取文请求。',
-          });
-        }
-      }),
     list: this.legacyAccountProcedure
       .input(AccountSchemas.list)
-      .query(async ({ input, ctx }) => {
+      .query(async ({ input }) => {
         const limit = input.limit ?? 1000;
         const { cursor } = input;
 
@@ -849,43 +556,14 @@ export class TrpcRouter {
         });
         let nextCursor: typeof cursor | undefined = undefined;
         if (items.length > limit) {
-          // Remove the last item and use it as next cursor
-
           // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
           const nextItem = items.pop()!;
           nextCursor = nextItem.id;
         }
 
-        const disabledAccounts = this.trpcService.getBlockedAccountIds();
-        const identifiedItems = await Promise.all(
-          items.map(async (item) => {
-            const nativeLoginAt = await nativeAccountLoginAt(item.id);
-            const profile = await nativeAccountProfile(item.id, nativeLoginAt);
-            return {
-              ...item,
-              nativeLoginAt,
-              platformName: profile?.name || null,
-              platformAvatar: profile?.avatar || null,
-            };
-          }),
-        );
-        const access = await readOwnerAccountAccess(
-          (ctx as any).isLocal
-            ? process.env.OWNER_SEARCH_CONFIG_FILE
-            : undefined,
-          (ctx as any).isLocal && process.env.OWNER_SEARCH_CONFIG_FILE
-            ? await this.prismaService.feed.findMany({
-                select: { id: true, mpName: true, collectionChannel: true },
-              })
-            : [],
-          identifiedItems,
-        );
         return {
-          blocks: disabledAccounts,
-          items: identifiedItems.map((item) => ({
-            ...item,
-            ...access.get(item.id),
-          })),
+          blocks: [] as string[],
+          items,
           nextCursor,
         };
       }),
@@ -929,7 +607,6 @@ export class TrpcRouter {
             updatedAt: true,
           },
         });
-        this.trpcService.removeBlockedAccount(id);
 
         return account;
       }),
@@ -937,16 +614,13 @@ export class TrpcRouter {
       .input(AccountSchemas.edit)
       .mutation(async ({ input }) => {
         const { id, data } = input;
-        const account = await editAccount(this.prismaService, id, data);
-        this.trpcService.removeBlockedAccount(id);
-        return account;
+        return editAccount(this.prismaService, id, data);
       }),
     delete: this.legacyAccountProcedure
       .input(z.string())
       .mutation(async ({ input: id }) => {
         await createVerifiedSqliteBackup({ allowMysqlSkip: true });
         await this.prismaService.account.delete({ where: { id } });
-        this.trpcService.removeBlockedAccount(id);
 
         return id;
       }),
@@ -1020,58 +694,15 @@ export class TrpcRouter {
       .mutation(({ input }) =>
         this.trpcService.moveFeeds(input.ids, input.groupId),
       ),
-    searchCandidates: this.trpcService.protectedProcedure
-      .input(z.object({ mpId: z.string().regex(/^MP_WXS_\d{5,15}$/) }))
-      .query(({ input }) => this.readSearchCandidateSnapshot(input.mpId)),
-    scanCandidates: this.trpcService.protectedProcedure
-      .input(z.object({ mpId: z.string().regex(/^MP_WXS_\d{5,15}$/) }))
-      .mutation(async ({ input }) => {
-        if (
-          input.mpId !== process.env.OWNER_SEARCH_CANDIDATE_FEED_ID ||
-          !process.env.OWNER_SEARCH_CANDIDATE_SNAPSHOT_FILE
-        )
-          throw new TRPCError({
-            code: 'PRECONDITION_FAILED',
-            message: '该公众号未配置候选扫描。',
-          });
-        try {
-          return await scanOwnerCandidates(input.mpId);
-        } catch {
-          // Search keeps its own durable cooldown and access-stop reason.
-          // Do not leak session/config paths or upstream response details.
-          throw new TRPCError({
-            code: 'PRECONDITION_FAILED',
-            message:
-              '候选扫描未完成；请检查私人搜索会话、冷却或停止记录。旧候选快照已保留。',
-          });
-        }
-      }),
     addCapability: this.trpcService.protectedProcedure
       .input(
         z
-          .object({ source: z.enum(['native', 'wechat2rss']).optional() })
+          .object({ source: z.enum(['wechat2rss']).optional() })
           .strict()
           .optional(),
       )
       .query(({ input }) =>
         this.trpcService.subscriptionAddCapability(input?.source),
-      ),
-    repairNativeSource: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            feedId: z.string().regex(/^MP_WXS_\d{5,15}$/),
-            accountId: z.string().regex(/^\d{1,20}$/),
-            confirmed: z.literal(true),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) =>
-        this.trpcService.repairExistingSubscription(
-          input.feedId,
-          input.accountId,
-          !!(ctx as any).isLocal,
-        ),
       ),
     subscriptionTasks: this.trpcService.protectedProcedure.query(async () => ({
       items: await this.trpcService.subscriptionTaskList(),
@@ -1188,7 +819,7 @@ export class TrpcRouter {
       .input(
         z.object({
           articleUrl: z.string().url().max(4096),
-          source: z.enum(['native', 'wechat2rss']).optional(),
+          source: z.enum(['wechat2rss']).optional(),
           accountId: z
             .string()
             .regex(/^\d{1,20}$/)
@@ -1687,64 +1318,6 @@ export class TrpcRouter {
         ) + exported.markdown,
     };
   }
-
-  platformRouter = this.trpcService.router({
-    getMpArticles: this.legacyAccountProcedure
-      .input(PlatformSchemas.getMpArticles)
-      .mutation(async ({ input: { mpId } }) => {
-        try {
-          const results = await this.trpcService.getMpArticles(mpId);
-          return results;
-        } catch (err: any) {
-          this.logger.log('getMpArticles err: ', err);
-          throw new TRPCError({
-            code: 'INTERNAL_SERVER_ERROR',
-            message: err.response?.data?.message || err.message,
-            cause: err.stack,
-          });
-        }
-      }),
-    getMpInfo: this.legacyAccountProcedure
-      .input(PlatformSchemas.getMpInfo)
-      .mutation(async ({ input: { wxsLink: url } }) => {
-        try {
-          const results = await this.trpcService.getMpInfo(url);
-          return results;
-        } catch (err: any) {
-          this.logger.log('getMpInfo err: ', err);
-          throw new TRPCError({
-            code: 'INTERNAL_SERVER_ERROR',
-            message: err.response?.data?.message || err.message,
-            cause: err.stack,
-          });
-        }
-      }),
-
-    createLoginUrl: this.legacyAccountProcedure.mutation(async () => {
-      try {
-        return await this.trpcService.createLoginUrl();
-      } catch (err: any) {
-        throw new TRPCError({
-          code: 'INTERNAL_SERVER_ERROR',
-          message: err.message || '获取微信登录二维码失败',
-          cause: err.stack,
-        });
-      }
-    }),
-    getLoginResult: this.legacyAccountProcedure
-      .input(PlatformSchemas.getLoginResult)
-      .query(async ({ input }) => {
-        try {
-          return await this.trpcService.getLoginResult(input.id);
-        } catch (err: any) {
-          throw new TRPCError({
-            code: 'INTERNAL_SERVER_ERROR',
-            message: err.message || '轮询登录状态失败',
-            cause: err.stack,
-          });
-        }
-      }),
-  });
 
   xiaohongshuRouter = this.trpcService.router({
     connectionStatus: this.trpcService.protectedProcedure.query(({ ctx }) => {
@@ -2743,43 +2316,6 @@ export class TrpcRouter {
         this.requireLocalXhsAccess(ctx);
         return this.xhsSubscriptions!.refresh(input);
       }),
-    legacyRefresh: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            id: z.string().min(1).max(128),
-            operationId: z.string().uuid().optional(),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhs.legacyRefresh(input.id, input.operationId);
-      }),
-    refreshStatus: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            id: z.string().min(1).max(128),
-            operationId: z.string().uuid(),
-          })
-          .strict(),
-      )
-      .query(({ input }) =>
-        this.xhs.refreshStatus(input.id, input.operationId),
-      ),
-    stopRefresh: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            id: z.string().min(1).max(128),
-            operationId: z.string().uuid().optional(),
-          })
-          .strict(),
-      )
-      .mutation(({ input }) =>
-        this.xhs.stopRefresh(input.id, input.operationId),
-      ),
     prepareRefreshBatchLocalCancellation: this.trpcService.protectedProcedure
       .input(z.object({ batchId: z.string().uuid() }).strict())
       .query(({ input, ctx }) => {
@@ -2898,7 +2434,6 @@ export class TrpcRouter {
     feed: this.feedRouter,
     account: this.accountRouter,
     article: this.articleRouter,
-    platform: this.platformRouter,
     collection: this.collectionRouter,
     xiaohongshu: this.xiaohongshuRouter,
   });

@@ -8,9 +8,7 @@ import {
   SubscriptionDialog,
 } from '@web/components/SubscriptionPrimitives';
 import ArticleExportGuidance from '@web/components/ArticleExportGuidance';
-import OperationNotice, {
-  FailureNotice,
-} from '@web/components/OperationNotice';
+import { FailureNotice } from '@web/components/OperationNotice';
 import { exportArticleBatches } from '@web/utils/export-article-batches';
 import {
   Button,
@@ -40,7 +38,6 @@ import ArticleList from './list';
 import ManagementFolders from '@web/components/ManagementFolders';
 import FeedAvatar from '@web/components/FeedAvatar';
 import LocalCollection from './collection';
-import PublicAlbums from './public-albums';
 import SubscriptionTasks from './subscription-tasks';
 import ManualRefreshProgress from './manual-refresh-progress';
 import CacheSyncStatus from './cache-sync-status';
@@ -133,13 +130,6 @@ const Feeds = () => {
 
   const { mutateAsync: addSubscriptionBatch, isLoading: isGetMpInfoLoading } =
     trpc.feed.addSubscriptionBatch.useMutation({ retry: false });
-  const { mutateAsync: repairNativeSource } =
-    trpc.feed.repairNativeSource.useMutation({});
-  const [repairTarget, setRepairTarget] = useState<{
-    id: string;
-    mpName: string;
-  } | null>(null);
-  const [repairMessages, setRepairMessages] = useState<string[]>([]);
   const { mutateAsync: updateMpInfo } = trpc.feed.edit.useMutation({});
 
   const [isAddingSubscriptions, setIsAddingSubscriptions] = useState(false);
@@ -154,14 +144,7 @@ const Feeds = () => {
     (source) => source.source === addSourceSelection,
   );
   const addCapability =
-    !addCapabilityError && selectedAddSource
-      ? {
-          ...selectedAddSource,
-          existingRepairAvailable:
-            defaultAddCapability?.existingRepairAvailable,
-        }
-      : undefined;
-  const [addAccountId, setAddAccountId] = useState('');
+    !addCapabilityError && selectedAddSource ? selectedAddSource : undefined;
   const [addMessages, setAddMessages] = useState<string[]>([]);
   const addingSubscriptions = useRef(false);
   const cancelSubscriptions = useRef(false);
@@ -172,17 +155,6 @@ const Feeds = () => {
     },
     [],
   );
-  const { data: addAccounts, error: addAccountsError } =
-    trpc.account.list.useQuery(
-      {},
-      {
-        enabled:
-          (isOpen && !!addCapability?.requiresAccount) ||
-          (!!repairTarget && !!defaultAddCapability?.existingRepairAvailable),
-        retry: false,
-        refetchOnWindowFocus: false,
-      },
-    );
   const { mutateAsync: refreshMpArticles } =
     trpc.feed.refreshArticles.useMutation();
   const { mutateAsync: beginRefreshAll } =
@@ -282,94 +254,7 @@ const Feeds = () => {
 
   const [wxsLink, setWxsLink] = useState('');
   const handleOpenAdd = () => {
-    if (!addingSubscriptions.current && !repairTarget) onOpen();
-  };
-  const handleOpenRepair = (feed: { id: string; mpName: string }) => {
-    if (addingSubscriptions.current || isOpen) return;
-    setRepairMessages([]);
-    setRepairTarget({ id: feed.id, mpName: feed.mpName });
-  };
-  const handleCancelRepair = () => {
-    if (addingSubscriptions.current) {
-      cancelSubscriptions.current = true;
-      toast.warning('已关闭修复窗口；已发送的请求无法撤回，不会自动重试。');
-    }
-    setRepairTarget(null);
-  };
-  const handleRepairConfirm = async () => {
-    if (addingSubscriptions.current || !repairTarget) return;
-    if (!defaultAddCapability?.existingRepairAvailable) {
-      toast.error('当前无法修复来源，请先检查服务状态。');
-      return;
-    }
-    if (!addAccountId) {
-      toast.error('请先选择已登录且可用的账号');
-      return;
-    }
-    const target = repairTarget;
-    addingSubscriptions.current = true;
-    cancelSubscriptions.current = false;
-    setIsAddingSubscriptions(true);
-    setRepairMessages([]);
-    try {
-      const result = await repairNativeSource({
-        feedId: target.id,
-        accountId: addAccountId,
-        confirmed: true,
-      });
-      await refreshFeedViews(
-        refetchFeedList,
-        () => queryUtils.article.list.reset(),
-        () => queryUtils.article.summary.invalidate(),
-      );
-      if (cancelSubscriptions.current) return;
-      const details = [
-        result.message,
-        result.httpStatus === undefined ? '' : `HTTP ${result.httpStatus}`,
-        result.businessCode === undefined
-          ? ''
-          : `业务码 ${result.businessCode}`,
-      ]
-        .filter(Boolean)
-        .join('；');
-      setRepairMessages([details]);
-      if (result.accepted && !result.pending && result.feed?.id === target.id) {
-        toast.success('本号来源已修复', {
-          description: (
-            <OperationNotice message="查看来源修复结果">
-              {details}
-            </OperationNotice>
-          ),
-        });
-        setRepairTarget(null);
-      } else
-        toast.warning('本号来源修复未完成', {
-          description: (
-            <OperationNotice message="查看来源修复结果">
-              {details}
-            </OperationNotice>
-          ),
-        });
-    } catch (error) {
-      if (!cancelSubscriptions.current) {
-        const message =
-          error instanceof Error
-            ? error.message
-            : '来源修复未完成，旧数据保留。';
-        setRepairMessages([message]);
-        toast.error('来源修复未完成', {
-          description: (
-            <FailureNotice
-              error={message}
-              fallback="来源修复未完成，已有内容保留。"
-            />
-          ),
-        });
-      }
-    } finally {
-      addingSubscriptions.current = false;
-      setIsAddingSubscriptions(false);
-    }
+    if (!addingSubscriptions.current) onOpen();
   };
   const handleCancelAdd = () => {
     cancelSubscriptions.current = true;
@@ -437,7 +322,6 @@ const Feeds = () => {
     else setIsManualBatchRefreshing(false);
   };
   const [isRefreshedAll, setIsRefreshedAll] = useState(false);
-  const [isCollectingAlbums, setIsCollectingAlbums] = useState(false);
   const [updateStates, setUpdateStates] = useState<
     Record<
       string,
@@ -887,25 +771,6 @@ const Feeds = () => {
   const currentMpInfo = useMemo(() => {
     return feedData?.items.find((item) => item.id === currentMpId);
   }, [currentMpId, feedData?.items]);
-  const {
-    data: searchCandidates,
-    error: searchCandidatesError,
-    isFetching: isReadingSearchCandidates,
-    refetch: refetchSearchCandidates,
-  } = trpc.feed.searchCandidates.useQuery(
-    { mpId: currentMpId },
-    {
-      enabled: Boolean(currentMpInfo) && /^MP_WXS_\d{5,15}$/.test(currentMpId),
-      refetchOnWindowFocus: false,
-      retry: false,
-    },
-  );
-  const {
-    mutateAsync: scanCandidates,
-    isLoading: isScanningCandidates,
-    data: candidateScanResult,
-    error: candidateScanError,
-  } = trpc.feed.scanCandidates.useMutation();
   const persistedUpdate = useMemo(() => {
     try {
       const result = JSON.parse(currentMpInfo?.lastCollectionResult || 'null');
@@ -937,16 +802,6 @@ const Feeds = () => {
     currentUpdate?.source === 'unavailable' ||
     currentUpdate?.status === 'failed' ||
     currentUpdate?.status === 'blocked';
-  const currentAlbumIds = useMemo<string[]>(() => {
-    try {
-      const ids: unknown = JSON.parse(currentMpInfo?.publicAlbumIds || '[]');
-      return Array.isArray(ids)
-        ? ids.filter((item): item is string => typeof item === 'string')
-        : [];
-    } catch {
-      return [];
-    }
-  }, [currentMpInfo?.publicAlbumIds]);
   const collectionRoute = currentMpInfo?.collectionRoute;
   const collectionChannel = collectionRoute?.channel;
   const collectionChannelLabel = acceptanceMode
@@ -954,9 +809,6 @@ const Feeds = () => {
     : collectionChannel
       ? {
           wechat2rss: 'Wechat2RSS 私有实例',
-          'public-album': '所选官方合集订阅',
-          'owner-web-search': '腾讯号名搜索',
-          'owner-weread-latest': '腾讯读书订阅更新',
           unavailable: '暂无可用通道',
         }[collectionChannel]
       : '等待获取通道状态';
@@ -972,19 +824,13 @@ const Feeds = () => {
       : '';
   const collectionDescription = acceptanceMode
     ? '自主发现26条；已核验原文缓存2篇，近期待核验3篇。普通更新未发请求；正文来源受限，已有缓存和下载可检查。搜索覆盖不保证完整。'
-    : collectionChannel === 'owner-weread-latest'
-      ? '更新与定时任务使用本号已绑定的腾讯读书通道：已连接目录模式按最近10篇更新正文和图片，旧当前篇模式读取一篇。实际返回数量和完成情况以最近操作结果为准，不保证全部历史或最新文章齐全；遇限制即停止并保留旧正文。'
-      : collectionChannel === 'owner-web-search'
-        ? '更新和定时任务直接请求腾讯搜索与原文，保存取得的正文。搜索可能漏文；认证、验证或频控限制会停止请求并显示原因。'
-        : collectionChannel === 'wechat2rss'
-          ? '更新请求提交后，上游检查与现存缓存同步分别确认；缓存有内容不代表本轮采集完成。正文和图片以实际保存结果为准。'
-          : collectionChannel === 'public-album'
-            ? `“更新”在线刷新已绑定的 ${currentAlbumIds.length} 个官方合集，核验原文并本地缓存正文图片；覆盖这些合集，不代表公众号全部历史。该通道不提供阅读、点赞或收藏。`
-            : collectionChannel === 'unavailable'
-              ? collectionRoute?.selectedBy === 'invalid'
-                ? '采集通道配置无效；“更新”和定时任务会记录阻塞。可在专用采集成功后重新保存通道。已有数据和导出仍可使用。'
-                : '尚无可用的内置列表通道；“更新”和定时任务会记录阻塞，不读取旧本地目录。已有数据和导出仍可使用。'
-              : '正在获取后续更新使用的通道。';
+    : collectionChannel === 'wechat2rss'
+      ? '更新请求提交后，上游检查与现存缓存同步分别确认；缓存有内容不代表本轮采集完成。正文和图片以实际保存结果为准。'
+      : collectionChannel === 'unavailable'
+        ? collectionRoute?.selectedBy === 'invalid'
+          ? '采集通道配置无效；“更新”和定时任务会记录阻塞。已有数据和导出仍可使用。'
+          : '尚无可用的内置列表通道；“更新”和定时任务会记录阻塞，不读取旧本地目录。已有数据和导出仍可使用。'
+        : '正在获取后续更新使用的通道。';
 
   const readingStatus =
     currentMpInfo?.status === 0
@@ -1605,15 +1451,13 @@ const Feeds = () => {
                         isAddFeedLoading ||
                         refreshingMpIds.includes(currentMpInfo.id) ||
                         isManualBatchRefreshing ||
-                        !!isRefreshAllMpArticlesRunning ||
-                        isCollectingAlbums
+                        !!isRefreshAllMpArticlesRunning
                       }
                       onPress={async () => {
                         const mpId = currentMpInfo.id;
                         if (
                           !mpId ||
                           isAddFeedLoading ||
-                          isCollectingAlbums ||
                           isRefreshAllMpArticlesRunning
                         )
                           return;
@@ -1739,15 +1583,10 @@ const Feeds = () => {
                       isAddFeedLoading ||
                       isRefreshAllMpArticlesRunning ||
                       isManualBatchRefreshing ||
-                      refreshingMpIds.length > 0 ||
-                      isCollectingAlbums
+                      refreshingMpIds.length > 0
                     }
                     onPress={async () => {
-                      if (
-                        isAddFeedLoading ||
-                        isCollectingAlbums ||
-                        isRefreshAllMpArticlesRunning
-                      )
+                      if (isAddFeedLoading || isRefreshAllMpArticlesRunning)
                         return;
                       const token = beginManualRefresh('');
                       if (!token) return;
@@ -1838,9 +1677,7 @@ const Feeds = () => {
                       content={
                         collectionChannel === 'wechat2rss'
                           ? '定时使用同一后台来源；全局定时任务仍需在服务端启用。'
-                          : collectionChannel === 'public-album'
-                            ? '定时在线刷新已绑定公开合集；不代表公众号全量采集'
-                            : '尚无可用的后台来源；定时任务会记录阻塞状态'
+                          : '尚无可用的后台来源；定时任务会记录阻塞状态'
                       }
                     >
                       <div className="flex items-center">
@@ -1973,29 +1810,6 @@ const Feeds = () => {
                   </div>
                 ) : null}
 
-                {currentMpInfo && !acceptanceMode && (
-                  <Tooltip content="补采成功后，将保存公开合集为后续普通更新和定时任务使用的通道；失败保留原通道。">
-                    <span className="inline-flex">
-                      <PublicAlbums
-                        mpId={currentMpInfo.id}
-                        name={currentMpInfo.mpName}
-                        albumIds={currentAlbumIds}
-                        hasLocalDirectory={!!currentMpInfo.localDirectory}
-                        isDisabled={
-                          refreshingMpIds.includes(currentMpInfo.id) ||
-                          isManualBatchRefreshing ||
-                          !!isRefreshAllMpArticlesRunning ||
-                          isCollectingAlbums
-                        }
-                        onBusyChange={setIsCollectingAlbums}
-                        onResult={(source, message) =>
-                          rememberUpdate(currentMpInfo.id, source, message)
-                        }
-                      />
-                    </span>
-                  </Tooltip>
-                )}
-
                 {!privateOnlineMode && (
                   <LocalCollection
                     showMetricsExport={
@@ -2025,24 +1839,6 @@ const Feeds = () => {
 
                 {currentMpInfo ? (
                   <>
-                    {currentMpInfo.status === 1 &&
-                      (!currentMpInfo.collectionChannel ||
-                        currentMpInfo.collectionChannel === 'unavailable') && (
-                        <Button
-                          size="sm"
-                          className="mac-btn-outline"
-                          isDisabled={
-                            isAddFeedLoading ||
-                            refreshingMpIds.includes(currentMpInfo.id) ||
-                            isManualBatchRefreshing ||
-                            !!isRefreshAllMpArticlesRunning ||
-                            isCollectingAlbums
-                          }
-                          onPress={() => handleOpenRepair(currentMpInfo)}
-                        >
-                          修复本号来源
-                        </Button>
-                      )}
                     <a
                       target="_blank"
                       rel="noopener noreferrer"
@@ -2118,7 +1914,6 @@ const Feeds = () => {
                 >
                   <p
                     className={
-                      collectionChannel === 'public-album' ||
                       collectionChannel === 'unavailable'
                         ? 'font-medium text-orange-700 dark:text-orange-300'
                         : 'font-medium'
@@ -2137,9 +1932,7 @@ const Feeds = () => {
                       className={
                         updateFailed
                           ? 'mt-1 text-red-600'
-                          : currentUpdate.source === 'public-album'
-                            ? 'mt-1 text-orange-700 dark:text-orange-300'
-                            : 'mt-1 text-neutral-500'
+                          : 'mt-1 text-neutral-500'
                       }
                     >
                       最近操作{' '}
@@ -2148,111 +1941,6 @@ const Feeds = () => {
                     </p>
                   )}
                 </div>
-              )}
-              {currentMpInfo && (searchCandidates || searchCandidatesError) && (
-                <details
-                  key={currentMpId}
-                  className="border-b border-neutral-200 bg-amber-50/50 text-sm dark:border-neutral-700 dark:bg-neutral-900"
-                >
-                  <summary className="cursor-pointer px-4 py-3 font-medium">
-                    待核验搜索候选
-                    {searchCandidates
-                      ? ` · ${searchCandidates.candidates.length} 条 · 列表不完整`
-                      : ' · 快照不可用'}
-                  </summary>
-                  <div className="px-4 pb-3">
-                    {searchCandidatesError ? (
-                      <p role="alert" className="text-red-600">
-                        <FailureNotice
-                          error={searchCandidatesError}
-                          fallback="候选文章暂时无法读取，请稍后重试。"
-                        />
-                      </p>
-                    ) : searchCandidates ? (
-                      <>
-                        <p className="text-neutral-600 dark:text-neutral-400">
-                          搜索快照 · 采集于{' '}
-                          {dayjs(searchCandidates.capturedAt).format(
-                            'YYYY-MM-DD HH:mm:ss',
-                          )}
-                          {' · '}
-                          {searchCandidates.pages} 页
-                          {searchCandidates.truncated ? ' · 已截断' : ''}
-                        </p>
-                        <p className="mt-1 text-amber-800 dark:text-amber-300">
-                          搜索索引时间不是发表时间。正文与真实发表时间待核验，本快照未作为文章入库；搜索结果不能保证本号文章齐全。
-                        </p>
-                        <ul className="mt-2 max-h-72 divide-y divide-neutral-200 overflow-auto dark:divide-neutral-700">
-                          {searchCandidates.candidates.map((candidate) => (
-                            <li key={candidate.id} className="py-2">
-                              <a
-                                href={candidate.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="break-words text-blue-700 hover:underline dark:text-blue-300"
-                              >
-                                {candidate.title}
-                              </a>
-                              <p className="mt-1 text-xs text-neutral-500">
-                                搜索索引时间：
-                                {candidate.indexTimestamp
-                                  ? dayjs(
-                                      candidate.indexTimestamp * 1000,
-                                    ).format('YYYY-MM-DD HH:mm:ss')
-                                  : '未提供'}
-                                {' · '}待核验
-                              </p>
-                            </li>
-                          ))}
-                        </ul>
-                        {!searchCandidates.candidates.length && (
-                          <p className="mt-2 text-neutral-500">
-                            快照中没有候选。
-                          </p>
-                        )}
-                      </>
-                    ) : null}
-                    <Button
-                      size="sm"
-                      variant="light"
-                      className="mt-2"
-                      isLoading={isReadingSearchCandidates}
-                      onPress={() => refetchSearchCandidates()}
-                    >
-                      重新读取快照
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="light"
-                      className="ml-2 mt-2"
-                      isLoading={isScanningCandidates}
-                      onPress={async () => {
-                        try {
-                          await scanCandidates({ mpId: currentMpId });
-                          await refetchSearchCandidates();
-                        } catch {
-                          // The protected mutation shows a safe error below.
-                        }
-                      }}
-                    >
-                      扫描新候选
-                    </Button>
-                    {candidateScanResult && (
-                      <p className="mt-2 text-neutral-600 dark:text-neutral-400">
-                        扫描完成：{candidateScanResult.candidates}{' '}
-                        条候选。文章正文和发表时间仍需核验。
-                      </p>
-                    )}
-                    {candidateScanError && (
-                      <p role="alert" className="mt-2 text-red-600">
-                        <FailureNotice
-                          error={candidateScanError}
-                          fallback="检查未完成，请稍后重试。"
-                        />
-                      </p>
-                    )}
-                  </div>
-                </details>
               )}
             </details>
           )}
@@ -2472,84 +2160,6 @@ const Feeds = () => {
               }}
             >
               开始导出 {exportCount ?? ''} 篇
-            </Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
-      <Modal
-        isOpen={!!repairTarget}
-        onOpenChange={(open) => {
-          if (!open) handleCancelRepair();
-        }}
-      >
-        <ModalContent>
-          <ModalHeader>修复已有订阅来源</ModalHeader>
-          <ModalBody>
-            <p>本次公众号：{repairTarget?.mpName}</p>
-            <p className="text-default-600 text-sm">
-              使用所选账号修复当前订阅并更新最近10篇正文和图片。已有文章会保留；遇到限制会停止，不会自动重试或更换账号。
-            </p>
-            {!defaultAddCapability?.existingRepairAvailable && (
-              <p role="status">
-                {addCapabilityError
-                  ? '来源状态读取失败，请稍后重试。'
-                  : '正在核对来源；不可用时不能开始修复。'}
-              </p>
-            )}
-            <label className="flex flex-col gap-2 text-sm">
-              用于修复的网页登录账号
-              <select
-                aria-label="用于修复的网页登录账号"
-                value={addAccountId}
-                onChange={(event) => {
-                  if (!addingSubscriptions.current)
-                    setAddAccountId(event.target.value);
-                }}
-                disabled={isAddFeedLoading}
-                className="bg-content1 rounded-md border p-2"
-              >
-                <option value="">请选择已登录且可用的账号</option>
-                {addAccounts?.items.map((account) => (
-                  <option
-                    key={account.id}
-                    value={account.id}
-                    disabled={account.status !== 1 || !account.nativeLoginAt}
-                  >
-                    {account.platformName || account.name}
-                    {!account.nativeLoginAt ? '（需在网页完成登录）' : ''}
-                  </option>
-                ))}
-              </select>
-            </label>
-            {addAccountsError && (
-              <p role="alert">账号列表读取失败，请在账号页核对正常登录。</p>
-            )}
-            {repairMessages.length > 0 && (
-              <details>
-                <summary>查看修复结果详情</summary>
-                {repairMessages.map((message, index) => (
-                  <p key={index} role="status">
-                    {message}
-                  </p>
-                ))}
-              </details>
-            )}
-          </ModalBody>
-          <ModalFooter>
-            <Button variant="flat" onPress={handleCancelRepair}>
-              {isAddingSubscriptions ? '关闭（请求已发送）' : '取消'}
-            </Button>
-            <Button
-              color="primary"
-              isDisabled={
-                isAddFeedLoading ||
-                !defaultAddCapability?.existingRepairAvailable ||
-                !addAccountId
-              }
-              isLoading={isAddingSubscriptions}
-              onPress={handleRepairConfirm}
-            >
-              确认修复并更新最近10篇
             </Button>
           </ModalFooter>
         </ModalContent>

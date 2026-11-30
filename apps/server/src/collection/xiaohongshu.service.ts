@@ -1,21 +1,9 @@
-import {
-  assertChannelRunnable,
-  taskDatabaseFor,
-  withChannelExecution,
-} from './channel-task-control';
 import { ArticlePreparation } from '../article-local-save';
 import { xhsOriginalLink } from './xhs-original-link';
-import { Inject, Injectable, Optional } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { TRPCError } from '@trpc/server';
 import { PrismaService } from '../prisma/prisma.service';
-import { Prisma, XhsCreator, XhsNote } from '@prisma/client';
-import {
-  appendXhsPage,
-  xhsArchiveDraft,
-  xhsPageLedger,
-  XhsNormalizedCandidate,
-} from './xiaohongshu-contract';
-import { saveLocalMediaImageSync } from './local-media-store';
+import { Prisma, XhsNote } from '@prisma/client';
 import { createVerifiedSqliteBackup } from './sqlite-backup';
 import {
   assertIncrementalTransaction,
@@ -51,29 +39,8 @@ import {
 import {
   inspectCachedMp4,
   prepareXhsVideoDownload,
-  XhsVerifiedVideoCache,
 } from '../xhs-video-download';
 
-export const XHS_SOURCE = Symbol('XHS_SOURCE');
-/** Optional acquired bytes at the internal normalized seam, never browser input. */
-export type XhsSubscriptionCandidate = XhsNormalizedCandidate & {
-  video?: XhsVerifiedVideoCache['video'];
-};
-/** Internal normalized seam only. No vendor URL/auth/schema or production adapter.
- * A future adapter must establish identities and whole-body/media evidence before
- * setting evidenceVerified. Client requests cannot supply this object.
- */
-export interface XhsSource {
-  read(creator: XhsCreator): Promise<{
-    authorId: string;
-    evidenceVerified: boolean;
-    pages: {
-      requestCursor: string | null;
-      nextCursor: string | null;
-      items: XhsSubscriptionCandidate[];
-    }[];
-  }>;
-}
 const fail = (
   message: string,
   code:
@@ -84,12 +51,6 @@ const fail = (
 ): never => {
   throw new TRPCError({ code, message });
 };
-const escape = (s: string) =>
-  s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
 
 function cachedVideoMetadata(
   note: Pick<
@@ -415,18 +376,13 @@ export function xhsProfileLink(raw: string) {
 @Injectable()
 export class XiaohongshuService {
   private readonly active = new Set<string>();
-  constructor(
-    private readonly prisma: PrismaService,
-    @Optional() @Inject(XHS_SOURCE) private readonly source?: XhsSource,
-  ) {}
+  constructor(private readonly prisma: PrismaService) {}
   capability() {
     return {
       platform: 'xiaohongshu' as const,
-      sourceConfigured: !!this.source,
-      canRefresh: !!this.source,
-      message: this.source
-        ? '来源已注册，更新仍须核验真实身份及完整图文。'
-        : '待接入数据源；可以管理待接入博主，尚不能读取新笔记。',
+      sourceConfigured: false,
+      canRefresh: false,
+      message: '待接入数据源；可以管理待接入博主，尚不能读取新笔记。',
     };
   }
   async list(input?: XhsCreatorFilter) {
@@ -560,52 +516,6 @@ export class XiaohongshuService {
     const c = await this.prisma.xhsCreator.findUnique({ where: { id } });
     if (!c) return fail('找不到该博主。', 'NOT_FOUND');
     return c;
-  }
-  /** Stop is durable even while a previously claimed source call is in flight.
-   * That call cannot commit notes after this update. Unresolved jobs remain
-   * closed for explicit recovery; stopping does not imply remote cancellation. */
-  async stopRefresh(id: string, operationId?: string) {
-    await this.getCreator(id);
-    if (operationId && !/^[a-f0-9-]{36}$/.test(operationId))
-      return fail('更新身份无效。', 'BAD_REQUEST');
-    return this.prisma.$transaction(async (tx) => {
-      const changed = operationId
-        ? await tx.$executeRaw`UPDATE xhs_refresh_jobs SET state = 'stopped' WHERE creator_id = ${id} AND owner = ${operationId} AND state = 'running'`
-        : await tx.$executeRaw`UPDATE xhs_refresh_jobs SET state = 'stopped' WHERE creator_id = ${id} AND state = 'running'`;
-      if (changed === 1) return { stopped: true };
-      if (!operationId) return { stopped: false };
-      const existing = await tx.$queryRaw<
-        Array<{ state: string }>
-      >`SELECT state FROM xhs_refresh_jobs WHERE creator_id = ${id} AND owner = ${operationId}`;
-      if (existing.length) return { stopped: existing[0].state === 'stopped' };
-      await tx.$executeRaw`INSERT INTO xhs_refresh_jobs (creator_id,generation,owner,started_at,state)
-        SELECT ${id}, COALESCE(MAX(generation),0)+1, ${operationId}, ${Date.now()}, 'stopped' FROM xhs_refresh_jobs WHERE creator_id = ${id}`;
-      return { stopped: true };
-    });
-  }
-  async refreshStatus(id: string, operationId: string) {
-    if (!/^[a-f0-9-]{36}$/.test(operationId))
-      return fail('更新身份无效。', 'BAD_REQUEST');
-    await this.getCreator(id);
-    const rows = await this.prisma.$queryRaw<
-      Array<{ state: string; outcome: string | null }>
-    >`
-      SELECT state, outcome FROM xhs_refresh_jobs WHERE creator_id = ${id} AND owner = ${operationId}`;
-    if (!rows.length) return { state: 'missing' as const };
-    const row = rows[0];
-    if (row.state === 'complete' && row.outcome) {
-      const outcome = JSON.parse(row.outcome);
-      if (
-        !['complete', 'partial'].includes(outcome.status) ||
-        !Number.isSafeInteger(outcome.added) ||
-        typeof outcome.message !== 'string'
-      )
-        return fail('更新回执无效，已暂停。');
-      return { state: 'complete' as const, outcome };
-    }
-    if (row.state !== 'running' && row.state !== 'stopped')
-      return fail('更新状态无效，已暂停。');
-    return { state: row.state as 'running' | 'stopped' };
   }
   private async matchingNotes(
     creatorId?: string,
@@ -779,316 +689,6 @@ export class XiaohongshuService {
         ),
       )
       .digest('hex');
-  }
-  // Preserve internal callers of the original guarded collection operation.
-  // The router's metadata refresh remains on XhsSubscriptionService.
-  refresh(
-    ...args: Parameters<XiaohongshuService['legacyRefresh']>
-  ): ReturnType<XiaohongshuService['legacyRefresh']> {
-    return this.legacyRefresh(...args);
-  }
-
-  async legacyRefresh(
-    ...input: Parameters<XiaohongshuService['legacyRefreshOwned']>
-  ) {
-    return withChannelExecution(
-      'xiaohongshu',
-      () => this.legacyRefreshOwned(...input),
-      input[1] ? { kind: 'xhs-job', id: input[1] } : undefined,
-      await taskDatabaseFor(this.prisma),
-    );
-  }
-  private async legacyRefreshOwned(id: string, operationId?: string) {
-    await assertChannelRunnable(
-      'xiaohongshu',
-      operationId ? { kind: 'xhs-job', id: operationId } : undefined,
-      await taskDatabaseFor(this.prisma),
-    );
-    if (this.active.has(id))
-      return fail('该博主正在处理，不会重复发送请求。', 'CONFLICT');
-    this.active.add(id);
-    try {
-      const creator = await this.getCreator(id);
-      const owner = operationId || randomUUID();
-      if (operationId) {
-        const previous = await this.refreshStatus(id, owner);
-        if (previous.state === 'complete') return previous.outcome;
-        if (previous.state !== 'missing')
-          return fail(
-            '此前更新状态尚未确认，已暂停；不会自动重发。',
-            'CONFLICT',
-          );
-      }
-      if (!creator.enabled)
-        return {
-          status: 'paused' as const,
-          added: 0,
-          message: '博主已暂停，未请求数据源。',
-        };
-      if (!this.source)
-        return {
-          status: 'unconfigured' as const,
-          added: 0,
-          message: this.capability().message,
-        };
-      const startedAt = Date.now();
-      const claimed = await this.prisma.$executeRaw`
-        INSERT INTO xhs_refresh_jobs (creator_id, generation, owner, started_at, state)
-        SELECT ${id}, COALESCE(MAX(generation), 0) + 1, ${owner}, ${startedAt}, 'running'
-        FROM xhs_refresh_jobs WHERE creator_id = ${id}
-        HAVING NOT EXISTS (SELECT 1 FROM xhs_refresh_jobs WHERE creator_id = ${id} AND state IN ('running', 'stopped'))`;
-      if (claimed !== 1)
-        return fail('此前更新状态尚未确认，已暂停；不会自动重发。', 'CONFLICT');
-      const generationRows = await this.prisma.$queryRaw<
-        Array<{ generation: bigint | number }>
-      >`
-        SELECT generation FROM xhs_refresh_jobs WHERE creator_id = ${id} AND owner = ${owner} AND state = 'running'`;
-      if (generationRows.length !== 1)
-        return fail('更新身份未确认，已暂停。', 'CONFLICT');
-      const generation = Number(generationRows[0].generation);
-      const result = await this.source.read(creator);
-      if (
-        !result.evidenceVerified ||
-        (creator.externalAuthorId &&
-          creator.externalAuthorId !== result.authorId)
-      )
-        return fail('来源身份或完整图文证据未通过，旧归档保留。');
-      let ledger = xhsPageLedger(result.authorId);
-      const drafts = new Map<
-        string,
-        {
-          draft: ReturnType<typeof xhsArchiveDraft>;
-          video: XhsVerifiedVideoCache['video'] | null;
-          kind: 'image-text' | 'video';
-        }
-      >();
-      const timestamps = new Map<string, number>();
-      const observedTimes = new Map<string, number>();
-      const failedNotes = new Set<string>();
-      for (const page of result.pages) {
-        ledger = appendXhsPage(
-          ledger,
-          { authorId: result.authorId, ...page },
-          3,
-        ).ledger;
-        for (const item of page.items) {
-          // Identity and author are verified by appendXhsPage; do not isolate
-          // untrusted publication times as ordinary per-note failures.
-          if (
-            !Number.isSafeInteger(item.publishedAt) ||
-            item.publishedAt <= 0 ||
-            item.publishedAt > 253402300799
-          )
-            throw new Error('XHS_PUBLICATION_TIME_MISSING');
-          if (
-            observedTimes.has(item.noteId) &&
-            observedTimes.get(item.noteId) !== item.publishedAt
-          )
-            throw new Error('XHS_PUBLICATION_TIME_CONFLICT');
-          observedTimes.set(item.noteId, item.publishedAt);
-          try {
-            if (item.video && !Buffer.isBuffer(item.video.bytes))
-              throw new Error('XHS_VIDEO_INVALID');
-            const video =
-              item.kind === 'video' && item.video
-                ? { ...item.video, bytes: Buffer.from(item.video.bytes) }
-                : null;
-            const draft = xhsArchiveDraft(
-              result.authorId,
-              video ? { ...item, kind: 'image-text' } : item,
-            );
-            if (video) {
-              // Reuse the single-note byte/identity/text/cover/hash/container gate.
-              prepareXhsVideoDownload({
-                evidenceVerified: result.evidenceVerified,
-                note: item,
-                video,
-              });
-            } else if (item.video) throw new Error('XHS_VIDEO_INVALID');
-            if (
-              draft.status === 'candidate' &&
-              !draft.readyForEvidenceCheck &&
-              !video
-            )
-              throw new Error('XHS_NOTE_INCOMPLETE');
-            const previous = drafts.get(draft.noteKey);
-            if (
-              !previous ||
-              (previous.draft.status === 'video-skipped' && video)
-            )
-              drafts.set(draft.noteKey, { draft, video, kind: item.kind });
-            if (!timestamps.has(draft.noteKey))
-              timestamps.set(draft.noteKey, item.publishedAt);
-          } catch (error) {
-            if (
-              !(
-                (error instanceof ArticleDownloadError &&
-                  error.diagnostic.code === 'XHS_VIDEO_CACHE_INVALID') ||
-                (error instanceof Error &&
-                  [
-                    'XHS_VIDEO_INVALID',
-                    'XHS_NOTE_INCOMPLETE',
-                    'XHS_BODY_INVALID',
-                    'XHS_IMAGE_COUNT_INVALID',
-                    'XHS_IMAGE_ORDER_INVALID',
-                    'XHS_MEDIA_BUDGET_EXCEEDED',
-                    'IMAGE_RESPONSE_INVALID',
-                  ].includes(error.message))
-              )
-            )
-              throw error;
-            failedNotes.add(
-              JSON.stringify(['xiaohongshu', 'note', item.noteId]),
-            );
-          }
-        }
-      }
-      if (!result.pages.length) return fail('未收到可核验列表，旧归档保留。');
-      const expectedBytes = [...drafts.values()].reduce(
-        (bytes, { draft, video }) =>
-          bytes +
-          Buffer.byteLength(JSON.stringify({ ...draft, images: undefined })) +
-          (draft.images || []).reduce(
-            (sum, image) => sum + image.bytes.length * 2,
-            0,
-          ) +
-          (video?.bytes.length || 0),
-        4096,
-      );
-      const added = await incrementalWrite(this.prisma, expectedBytes, () =>
-        this.prisma.$transaction(async (tx) => {
-          await assertIncrementalTransaction(tx);
-          const current = await tx.xhsCreator.findUniqueOrThrow({
-            where: { id },
-          });
-          if (
-            !current.enabled ||
-            current.profileUrl !== creator.profileUrl ||
-            current.externalAuthorId !== creator.externalAuthorId
-          )
-            return fail('博主身份或启用状态已变化，旧归档保留。', 'CONFLICT');
-          const claim = await tx.$queryRaw<
-            Array<{ state: string; owner: string }>
-          >`
-          SELECT state, owner FROM xhs_refresh_jobs WHERE creator_id = ${id} AND generation = ${generation}`;
-          if (
-            claim.length !== 1 ||
-            claim[0].state !== 'running' ||
-            claim[0].owner !== owner
-          )
-            throw new Error('XHS_REFRESH_STOPPED');
-          let count = 0;
-          for (const { draft: d, video, kind } of drafts.values()) {
-            const old = await tx.xhsNote.findUnique({
-              where: { id: d.noteKey },
-            });
-            if (old) {
-              if (old.creatorId !== id)
-                return fail('笔记归属冲突，未覆盖旧内容。', 'CONFLICT');
-              if (old.status !== 'video-skipped' || !video) continue;
-            }
-            const contentHtml =
-              d.status === 'candidate'
-                ? '<div id="js_content">' +
-                  d.text
-                    .split('\n')
-                    .map((p) => '<p>' + escape(p) + '</p>')
-                    .join('') +
-                  d.images
-                    .map((i) => {
-                      const saved = saveLocalMediaImageSync(
-                        'xhs',
-                        i.bytes,
-                        i.type,
-                      );
-                      return `<img src="${saved.url}">`;
-                    })
-                    .join('') +
-                  // The shared video contract allows a real complete video with
-                  // no caption/cover. Mark this local-only structural placeholder;
-                  // title survives the unchanged sanitizer's attribute allowlist.
-                  (video && !d.text.trim() && !d.images.length
-                    ? '<p data-wewe-empty-video-caption title="wewe-empty-video-caption">本条视频没有正文文字。</p>'
-                    : '') +
-                  '</div>'
-                : null;
-            const data = {
-              title:
-                d.status === 'candidate' ? d.title : '视频笔记（未归档视频）',
-              status: d.status === 'candidate' ? 'complete' : 'video-skipped',
-              contentHtml,
-              kind,
-              videoBytes: video?.bytes ?? null,
-              videoMimeType: video?.mimeType ?? null,
-              videoExpectedBytes: video?.expectedBytes ?? null,
-              videoSha256: video?.sha256 ?? null,
-            };
-            if (old) {
-              // Only a skipped video's missing archive may be filled. Keep its
-              // stable ID, creator relation, and previously trusted publication time.
-              await tx.xhsNote.update({ where: { id: old.id }, data });
-            } else {
-              await tx.xhsNote.create({
-                data: {
-                  id: d.noteKey,
-                  creatorId: id,
-                  publishTime: timestamps.get(d.noteKey)!,
-                  ...data,
-                },
-              });
-            }
-            if (d.status === 'candidate') count++;
-          }
-          await tx.xhsCreator.update({
-            where: { id },
-            data: {
-              externalAuthorId: result.authorId,
-              lastStatus: ledger.supplierReportedEnd ? 'complete' : 'partial',
-              lastCheckedAt: Math.floor(Date.now() / 1000),
-            },
-          });
-          for (const noteId of failedNotes)
-            await tx.$executeRaw`INSERT INTO xhs_refresh_failures (creator_id,generation,note_id,code) VALUES (${id},${generation},${noteId},'NOTE_BODY_OR_MEDIA_INVALID')`;
-          const outcome = JSON.stringify({
-            status: failedNotes.size
-              ? 'partial'
-              : ledger.supplierReportedEnd
-                ? 'complete'
-                : 'partial',
-            added: count,
-            ...(failedNotes.size && ledger.supplierReportedEnd
-              ? { failedCount: failedNotes.size, failureScope: 'article' }
-              : {}),
-            message:
-              ledger.supplierReportedEnd && !failedNotes.size
-                ? '本次来源列表窗口处理完成；不表示全历史覆盖。'
-                : '已处理有限窗口或部分笔记失败，已有内容保留。',
-          });
-          const completed =
-            await tx.$executeRaw`UPDATE xhs_refresh_jobs SET state = 'complete', outcome = ${outcome} WHERE creator_id = ${id} AND generation = ${generation} AND owner = ${owner} AND state = 'running'`;
-          if (completed !== 1) throw new Error('XHS_REFRESH_STOPPED');
-          return count;
-        }),
-      );
-      return {
-        status:
-          ledger.supplierReportedEnd && !failedNotes.size
-            ? ('complete' as const)
-            : ('partial' as const),
-        added,
-        ...(failedNotes.size && ledger.supplierReportedEnd
-          ? { failureScope: 'article' as const, failedCount: failedNotes.size }
-          : {}),
-        message:
-          ledger.supplierReportedEnd && !failedNotes.size
-            ? '本次来源列表窗口处理完成；不表示全历史覆盖。'
-            : '已处理有限窗口或部分笔记失败，已有内容保留。',
-      };
-    } catch {
-      return fail('本次更新未完成，请核对数据源；旧归档保留，不会自动重试。');
-    } finally {
-      this.active.delete(id);
-    }
   }
   async engagement(input: {
     creatorId: string;

@@ -3,12 +3,7 @@ import { Button, Checkbox, Input } from '@nextui-org/react';
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { getAuthCode } from '@web/utils/auth';
 import { serverOriginUrl } from '@web/utils/env';
-import {
-  browserArticleTaskStatus,
-  mergeBrowserArticleTaskStatus,
-  type BrowserArticleTaskStatus,
-  type TimedArticleVerification,
-} from '@wewe-rss/shared';
+import { type TimedArticleVerification } from '@wewe-rss/shared';
 import {
   ArticleDownloadRequestError,
   verificationFromDownloadError,
@@ -68,14 +63,6 @@ function singleTaskStatus(raw: unknown): SingleTask | null {
   return task;
 }
 
-class GoneBrowserArticleTask extends Error {
-  constructor() {
-    super(
-      '本机任务状态已清理；若未收到保存结果，请检查保存目录后再开始新操作。',
-    );
-  }
-}
-
 export default function ArticleDownload() {
   const [url, setUrl] = useState('');
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -85,13 +72,6 @@ export default function ArticleDownload() {
     useState<TimedArticleVerification | null>(null);
   const [notice, setNotice] = useState('');
   const [saved, setSaved] = useState<SavedArticle | null>(null);
-  const [browserAvailable, setBrowserAvailable] = useState(false);
-  const [browserTask, setBrowserTask] =
-    useState<BrowserArticleTaskStatus | null>(null);
-  const [browserStatusUnreadable, setBrowserStatusUnreadable] = useState(false);
-  const [statusReadAttempt, setStatusReadAttempt] = useState(0);
-  const [statusReading, setStatusReading] = useState(false);
-  const [browserDestinationBound, setBrowserDestinationBound] = useState(false);
   const [singleTask, setSingleTask] = useState<SingleTask | null>(null);
   const [singleStatusError, setSingleStatusError] = useState('');
   const [singleReadAttempt, setSingleReadAttempt] = useState(0);
@@ -100,12 +80,9 @@ export default function ArticleDownload() {
     destination: string;
     articles: Array<{ articleId: string; title: string; publishTime: number }>;
   } | null>(null);
-  const browserActive =
-    !!browserTask &&
-    ['waiting', 'claimed', 'ready', 'saving'].includes(browserTask.state);
   const singleActive =
     !!singleTask && ['waiting', 'saving'].includes(singleTask.state);
-  const locked = busy || browserActive || singleActive;
+  const locked = busy || singleActive;
   const request = useRef<AbortController | null>(null);
   const dismissedSingleTasks = useRef(new Set<string>());
 
@@ -129,13 +106,6 @@ export default function ArticleDownload() {
       );
       const result = await response.json().catch(() => null);
       if (!response.ok || !result) {
-        if (
-          body === undefined &&
-          /^\/browser-task\/[a-f0-9-]{36}$/.test(endpoint) &&
-          response.status === 410 &&
-          result?.code === 'TASK_GONE'
-        )
-          throw new GoneBrowserArticleTask();
         throw new ArticleDownloadRequestError(
           result?.message || '本机保存操作失败，请检查服务或登录状态。',
           verificationFromDownloadError(
@@ -151,16 +121,6 @@ export default function ArticleDownload() {
     [],
   );
 
-  const forgetGoneTask = useCallback((taskId: string, cause: unknown) => {
-    if (!(cause instanceof GoneBrowserArticleTask)) return false;
-    // A definitive missing record differs from a transient failed read. It does
-    // not establish whether an earlier atomic save committed; never resave it.
-    setBrowserTask((current) => (current?.taskId === taskId ? null : current));
-    setBrowserStatusUnreadable(false);
-    setError(cause.message);
-    return true;
-  }, []);
-
   useEffect(() => {
     const controller = new AbortController();
     void api('/settings', undefined, controller.signal)
@@ -171,12 +131,6 @@ export default function ArticleDownload() {
             cause instanceof Error ? cause.message : '无法读取保存设置。',
           );
       });
-    void api('/browser-task', undefined, controller.signal)
-      .then((value) => {
-        setBrowserAvailable(value.available === true);
-        setBrowserDestinationBound(value.destinationBound === true);
-      })
-      .catch(() => {}); // Older/disabled deployments simply have no task action.
     return () => {
       controller.abort();
       request.current?.abort();
@@ -230,74 +184,6 @@ export default function ArticleDownload() {
     };
   }, [api, singleReadAttempt]);
 
-  const browserTaskId = browserTask?.taskId;
-  useEffect(() => {
-    if (!browserTaskId) return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    const poll = async () => {
-      setStatusReading(true);
-      try {
-        const status = browserArticleTaskStatus(
-          await api(
-            '/browser-task/' + browserTaskId,
-            undefined,
-            controller.signal,
-          ),
-        );
-        if (!status || status.taskId !== browserTaskId)
-          throw new Error('未收到有效的官方文章任务状态。');
-        if (controller.signal.aborted) return;
-        setBrowserTask((current) =>
-          mergeBrowserArticleTaskStatus(current, status),
-        );
-        setBrowserStatusUnreadable(false);
-        if (['waiting', 'claimed', 'saving'].includes(status.state))
-          timer = setTimeout(() => void poll(), 1000);
-      } catch (cause) {
-        if (controller.signal.aborted) return;
-        if (forgetGoneTask(browserTaskId, cause)) return;
-        // A failed local status read does not cancel capture or discard its body.
-        // Keep the task locked until an explicit read establishes its state.
-        setBrowserStatusUnreadable(true);
-        setError(cause instanceof Error ? cause.message : '任务状态读取失败。');
-      } finally {
-        if (!controller.signal.aborted) setStatusReading(false);
-      }
-    };
-    void poll();
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [api, browserTaskId, statusReadAttempt, forgetGoneTask]);
-
-  useEffect(() => {
-    if (!browserTaskId) return;
-    return () => {
-      // Cancel only when leaving/replacing the task, never when retrying a read.
-      void api('/browser-task/' + browserTaskId + '/cancel', {}).catch(
-        () => {},
-      );
-    };
-  }, [api, browserTaskId]);
-
-  const browserTaskDeadline = browserTask?.expiresAt;
-  useEffect(() => {
-    if (!browserTaskId || !browserTaskDeadline) return;
-    const timer = setTimeout(
-      () =>
-        setBrowserTask((current) =>
-          current?.taskId === browserTaskId &&
-          ['waiting', 'claimed', 'ready'].includes(current.state)
-            ? { ...current, state: 'expired', code: 'TASK_EXPIRED' }
-            : current,
-        ),
-      Math.max(0, Date.parse(browserTaskDeadline) - Date.now()),
-    );
-    return () => clearTimeout(timer);
-  }, [browserTaskId, browserTaskDeadline]);
-
   useEffect(() => {
     if (verification?.status !== 'available') return;
     const timer = setTimeout(
@@ -350,87 +236,10 @@ export default function ArticleDownload() {
     return result.pickToken as string;
   };
 
-  const startBrowserTask = () =>
-    void operate(async (signal) => {
-      setBrowserTask(null);
-      setBrowserStatusUnreadable(false);
-      let pickToken: string | undefined;
-      // Fixed-directory disclosure is issued only after the user's native choice.
-      if (browserDestinationBound && settings?.askEveryTime) {
-        const selected = await choose(signal);
-        if (!selected) return;
-        pickToken = selected;
-      }
-      const task = browserArticleTaskStatus(
-        await api(
-          '/browser-task',
-          { url: url.trim(), ...(pickToken ? { pickToken } : {}) },
-          signal,
-        ),
-      );
-      if (!task) throw new Error('未收到有效的官方文章接收任务。');
-      setBrowserTask(task);
-    });
-  const saveBrowserTask = () =>
-    void operate(async (signal) => {
-      if (!browserTaskId) return;
-      if (browserTask?.code === 'SAVE_DIRECTORY_CHANGED') return;
-      let gone = false;
-      let saveError: Error | undefined;
-      try {
-        let pickToken: string | undefined;
-        if (!browserTask?.destinationBound && settings?.askEveryTime) {
-          const selected = await choose(signal);
-          if (!selected) return;
-          pickToken = selected;
-        }
-        setBrowserTask((current) =>
-          current ? { ...current, state: 'saving', code: undefined } : current,
-        );
-        const result = await api(
-          '/browser-task/' + browserTaskId + '/save',
-          pickToken ? { pickToken } : {},
-          signal,
-        );
-        if (!result.saved || typeof result.markdownPath !== 'string')
-          throw new Error('未收到有效的本机保存结果。');
-        setSaved(result);
-      } catch (cause) {
-        saveError =
-          cause instanceof Error ? cause : new Error('本机保存未完成。');
-      } finally {
-        if (!signal.aborted) {
-          const status = browserArticleTaskStatus(
-            await api(
-              '/browser-task/' + browserTaskId,
-              undefined,
-              signal,
-            ).catch((cause) => {
-              gone = forgetGoneTask(browserTaskId, cause);
-              return null;
-            }),
-          );
-          if (status?.taskId === browserTaskId) {
-            setBrowserTask((current) =>
-              mergeBrowserArticleTaskStatus(current, status),
-            );
-            setBrowserStatusUnreadable(false);
-          } else if (!gone) {
-            // Save may already have committed. Read the same task before retrying
-            // a save instead of inferring failure or starting another capture.
-            setBrowserStatusUnreadable(true);
-          }
-        }
-      }
-      if (gone) throw new GoneBrowserArticleTask();
-      if (saveError) throw saveError;
-    });
-
   const download = (event: FormEvent) => {
     event.preventDefault();
     if (locked) return;
     void operate(async (signal) => {
-      setBrowserTask(null);
       let input: URL;
       try {
         input = new URL(url.trim());
@@ -491,7 +300,6 @@ export default function ArticleDownload() {
               setUrl(value);
               setError('');
               setVerification(null);
-              setBrowserTask(null);
               setSaved(null);
               setNotice('');
             }}
@@ -512,16 +320,8 @@ export default function ArticleDownload() {
                 aria-label="选择下载路径"
                 size="sm"
                 type="button"
-                isDisabled={
-                  busy ||
-                  singleActive ||
-                  (browserActive &&
-                    (browserTask?.destinationBound ||
-                      browserTask?.state !== 'ready')) ||
-                  !settings
-                }
+                isDisabled={busy || singleActive || !settings}
                 onPress={() => {
-                  if (browserActive && browserTask?.destinationBound) return;
                   void operate(async (signal) => {
                     await choose(signal);
                   });
@@ -530,11 +330,6 @@ export default function ArticleDownload() {
                 更改
               </Button>
             </div>
-            {browserActive && browserTask?.destinationBound && (
-              <p className="mt-2 text-sm">
-                本次下载已固定保存目录。如需更改，请取消本次任务后重新下载。
-              </p>
-            )}
             {!settings && (
               <Button
                 className="ml-2 mt-3"
@@ -587,15 +382,6 @@ export default function ArticleDownload() {
               </Checkbox>
             </div>
           </details>
-          {browserAvailable && (
-            <Button
-              type="button"
-              isDisabled={locked || !settings || !url.trim()}
-              onPress={startBrowserTask}
-            >
-              通过已打开的官方文章接收
-            </Button>
-          )}
         </form>
         {singleTask && (
           <div
@@ -771,91 +557,6 @@ export default function ArticleDownload() {
               <p className="text-default-600 mt-1 break-all">
                 {singleTask.markdownPath}
               </p>
-            )}
-          </div>
-        )}
-        {browserTask && (
-          <div className="bg-default-50 mt-5 rounded-xl p-4" aria-live="polite">
-            <p role="status">
-              {
-                {
-                  waiting: '等待您主动从官方文章页回送',
-                  claimed: '正在接收当前官方文章',
-                  ready: '正文和图片已通过接收校验，等待保存',
-                  saving: '正在保存到本机',
-                  saved: '本机保存已完成',
-                  cancelled: '任务已取消，未继续接收',
-                  expired: '任务已过期，未继续接收',
-                  failed: '文章接收校验未通过，未保存',
-                }[browserTask.state]
-              }
-            </p>
-            {browserTask.code === 'SAVE_RETRY_REQUIRED' && (
-              <p className="mt-2 text-sm">
-                {browserTask.destinationBound
-                  ? '保存未完成，可重试；更换目录请先取消任务。'
-                  : '保存未完成，可重新选择路径后保存。'}
-              </p>
-            )}
-            {browserTask.code === 'SAVE_DIRECTORY_CHANGED' && (
-              <p className="mt-2 text-sm">
-                保存目录已改变，请取消后重新创建任务。
-              </p>
-            )}
-            {browserTask.state === 'ready' && (
-              <Button
-                className="mt-3"
-                isDisabled={
-                  busy ||
-                  browserStatusUnreadable ||
-                  statusReading ||
-                  browserTask.code === 'SAVE_DIRECTORY_CHANGED'
-                }
-                onPress={saveBrowserTask}
-              >
-                保存已接收的正文和图片
-              </Button>
-            )}
-            {browserStatusUnreadable && browserActive && (
-              <div className="mt-3">
-                <p className="text-default-500 text-sm">
-                  本机任务状态暂未读到；任务仍保留，请先重新读取再保存。
-                </p>
-                <Button
-                  className="mt-2"
-                  type="button"
-                  isDisabled={busy || statusReading}
-                  onPress={() => {
-                    if (statusReading) return;
-                    setError('');
-                    setStatusReading(true);
-                    setStatusReadAttempt((attempt) => attempt + 1);
-                  }}
-                >
-                  重新读取本机任务状态
-                </Button>
-              </div>
-            )}
-            {browserActive && (
-              <Button
-                className="ml-2 mt-3"
-                isDisabled={busy || browserTask.state === 'saving'}
-                onPress={() =>
-                  void operate(async (signal) => {
-                    const status = browserArticleTaskStatus(
-                      await api(
-                        '/browser-task/' + browserTask.taskId + '/cancel',
-                        {},
-                        signal,
-                      ),
-                    );
-                    if (!status) throw new Error('未收到有效的取消结果。');
-                    setBrowserTask(status);
-                  })
-                }
-              >
-                取消接收任务
-              </Button>
             )}
           </div>
         )}

@@ -1,5 +1,6 @@
 import { projectWriterGate } from './collection/project-writer-boundary';
 import { NestFactory } from '@nestjs/core';
+import { AppModule } from './app.module';
 import { TrpcRouter } from '@server/trpc/trpc.router';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from './prisma/prisma.service';
@@ -19,11 +20,6 @@ import {
   startDailySqliteBackup,
   stopDailySqliteBackup,
 } from './collection/daily-sqlite-backup';
-import {
-  readBrowserTaskOptIn,
-  browserTaskApplication,
-  mountBrowserTaskTransport,
-} from './browser-task.opt-in';
 import { defaultWechat2RssSourceGate } from './collection/wechat2rss-source-gate';
 
 process.on('unhandledRejection', (reason, promise) => {
@@ -47,11 +43,7 @@ async function bootstrap() {
     process.env.DATABASE_URL,
     join(process.cwd(), 'prisma'),
   ); // Before Nest can initialize DB or schedules.
-  const browserOptIn = readBrowserTaskOptIn();
-  const app = await NestFactory.create<NestExpressApplication>(
-    browserTaskApplication(browserOptIn),
-    browserOptIn ? { bodyParser: false } : {},
-  );
+  const app = await NestFactory.create<NestExpressApplication>(AppModule);
   const configService = app.get(ConfigService);
 
   const { host, isProd, port } =
@@ -81,7 +73,6 @@ async function bootstrap() {
   });
   app.use(recoveryHoldHttp);
   app.use(startupAuditHttpGuard);
-  mountBrowserTaskTransport(app, { host, port }, browserOptIn);
   if (process.env.WEWE_ACCEPTANCE_MODE === '1')
     app.use((req, res, next) => {
       res.setHeader(

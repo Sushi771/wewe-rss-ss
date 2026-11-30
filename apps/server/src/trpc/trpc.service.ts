@@ -13,16 +13,11 @@ import {
   RefreshSubmissionError,
   RefreshSubmissionFailure,
 } from '../collection/refresh-response-receipt';
-import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ConfigurationType } from '@server/configuration';
-import { statusMap } from '@server/constants';
 import { PrismaService } from '@server/prisma/prisma.service';
 import { TRPCError, initTRPC } from '@trpc/server';
-import Axios, { AxiosInstance } from 'axios';
-import dayjs from 'dayjs';
-import timezone from 'dayjs/plugin/timezone';
-import utc from 'dayjs/plugin/utc';
 import { CollectionService } from '../collection/collection.service';
 import { savedBodyMediaInput } from '../collection/archive-provider-images';
 import { automaticMediaPlan } from '../collection/automatic-media-body';
@@ -41,7 +36,6 @@ import {
   assertProviderPage,
   ProviderPage,
 } from '../collection/subscription-provider';
-import { createVerifiedSqliteBackup } from '../collection/sqlite-backup';
 import {
   incrementalWrite,
   assertIncrementalTransaction,
@@ -83,14 +77,7 @@ import {
   moveManagementMembers,
   managementMemberIds,
 } from '../collection/xiaohongshu.service';
-import {
-  addNativeSubscription,
-  repairNativeSubscription,
-  SUBSCRIPTION_DISCOVERY,
-  subscriptionArticleUrl,
-  subscriptionDiscoveryUnavailable,
-  SubscriptionDiscoveryValidator,
-} from '../collection/subscription-add';
+import { subscriptionArticleUrl } from '../collection/subscription-add';
 import { BodyRetryBlockedError } from '../collection/article-body-retry';
 import { Feed } from '@prisma/client';
 import {
@@ -98,33 +85,12 @@ import {
   startupMessage,
   waitForStartupAudit,
 } from '../startup-audit';
-import { promises as fs } from 'node:fs';
-import { createHash } from 'node:crypto';
-import { ownerSessionCookie } from '../collection/owner-web-search';
-import {
-  saveNativeAccountSession,
-  saveNativeAccountProfile,
-} from '../collection/owner-weread-binding';
 import {
   CollectionRoute,
-  parseBoundAlbumIds,
   resolveCollectionRoute,
 } from '../collection/collection-channel';
 
-dayjs.extend(utc);
-dayjs.extend(timezone);
-
-type SubscriptionAddSource = 'native' | 'wechat2rss';
-
-/**
- * 读书账号每日小黑屋
- */
-const blockedAccountsMap = new Map<string, string[]>();
-
-import {
-  WereadService,
-  TokenInvalidError,
-} from '@server/weread/weread.service';
+type SubscriptionAddSource = 'wechat2rss';
 
 @Injectable()
 export class TrpcService {
@@ -199,15 +165,14 @@ export class TrpcService {
       });
     if (
       !databaseWritesAllowed() &&
-      ((type === 'mutation' &&
-        ![
-          'account.wechat2rssLoginStart',
-          'account.wechat2rssLoginPoll',
-          'account.wechat2rssLoginClose',
-          'article.exportMarkdown',
-          'feed.stopSubscriptionBatch',
-        ].includes(path)) ||
-        path === 'platform.getLoginResult')
+      type === 'mutation' &&
+      ![
+        'account.wechat2rssLoginStart',
+        'account.wechat2rssLoginPoll',
+        'account.wechat2rssLoginClose',
+        'article.exportMarkdown',
+        'feed.stopSubscriptionBatch',
+      ].includes(path)
     )
       throw new TRPCError({
         code: 'PRECONDITION_FAILED',
@@ -285,7 +250,6 @@ export class TrpcService {
       };
     }
   }
-  request: AxiosInstance;
   updateDelayTime = 60;
 
   private readonly logger = new Logger(this.constructor.name);
@@ -932,11 +896,7 @@ export class TrpcService {
   constructor(
     private readonly prismaService: PrismaService,
     private readonly configService: ConfigService,
-    private readonly wereadService: WereadService,
     private readonly collectionService: CollectionService,
-    @Optional()
-    @Inject(SUBSCRIPTION_DISCOVERY)
-    private readonly subscriptionDiscovery?: SubscriptionDiscoveryValidator,
   ) {
     this.subscriptionTasks = new Wechat2RssSubscriptionTasks(
       () => {
@@ -1048,132 +1008,10 @@ export class TrpcService {
     this.subscriptionBatches.attachReconciliation((id, createdAt, batchId) =>
       this.reconcileUnreservedRefresh(id, createdAt, batchId),
     );
-    const { url } =
-      this.configService.get<ConfigurationType['platform']>('platform')!;
     this.updateDelayTime =
       this.configService.get<ConfigurationType['feed']>(
         'feed',
       )!.updateDelayTime;
-
-    this.request = Axios.create({ baseURL: url, timeout: 30 * 1e3 });
-
-    this.request.interceptors.response.use(
-      (response) => {
-        return response;
-      },
-      async (error) => {
-        const errMsg = error.response?.data?.message || '';
-        const id = (error.config?.headers as any)?.xid;
-
-        const blockAccountIfNeeded = () => {
-          if (id) {
-            const today = this.getTodayDate();
-            const blockedAccounts = blockedAccountsMap.get(today) ?? [];
-            if (!blockedAccounts.includes(id)) {
-              blockedAccounts.push(id);
-            }
-            blockedAccountsMap.set(today, blockedAccounts);
-          }
-        };
-
-        if (errMsg.includes('WeReadError401')) {
-          // Token 永久失效，写库禁用，并抛出特殊错误阻止重试
-          if (id) {
-            await this.prismaService.account
-              .update({
-                where: { id },
-                data: { status: statusMap.INVALID },
-              })
-              .catch(() => {
-                /* 账号可能不存在，忽略 */
-              });
-            this.logger.error(
-              `账号（${id}）登录失效，已禁用，请在账号页面重新登录`,
-            );
-          }
-          blockAccountIfNeeded();
-          return Promise.reject(new TokenInvalidError(id ?? 'unknown'));
-        } else if (errMsg.includes('WeReadError429')) {
-          this.logger.warn(`账号（${id}）请求频繁，已加入今日小黑屋`);
-          blockAccountIfNeeded();
-        } else if (errMsg.includes('WeReadError400')) {
-          this.logger.error(`账号（${id}）处理请求参数出错: ${errMsg}`);
-          // 10s 后重试
-          await new Promise((resolve) => setTimeout(resolve, 10 * 1e3));
-        } else if (
-          error.code === 'ECONNABORTED' ||
-          error.message.includes('timeout')
-        ) {
-          this.logger.warn(`账号（${id}）请求超时 (15s+)，将自动重试`);
-          // 超时不封号，直接进入重试逻辑
-        } else if (
-          error.response?.status === 502 ||
-          error.response?.status === 504
-        ) {
-          this.logger.error(
-            `微信读书中转服务异常 (${error.response.status})：上游服务器 (${error.config?.baseURL}) 无法连接或源站已离线`,
-          );
-        } else {
-          this.logger.error(
-            "Can't handle this error:",
-            errMsg || error.message,
-          );
-        }
-
-        return Promise.reject(error);
-      },
-    );
-  }
-
-  removeBlockedAccount = (vid: string) => {
-    const today = this.getTodayDate();
-
-    const blockedAccounts = blockedAccountsMap.get(today);
-    if (Array.isArray(blockedAccounts)) {
-      const newBlockedAccounts = blockedAccounts.filter((id) => id !== vid);
-      blockedAccountsMap.set(today, newBlockedAccounts);
-    }
-  };
-
-  private getTodayDate() {
-    return dayjs.tz(new Date(), 'Asia/Shanghai').format('YYYY-MM-DD');
-  }
-
-  getBlockedAccountIds() {
-    const today = this.getTodayDate();
-    const disabledAccounts = blockedAccountsMap.get(today) || [];
-    this.logger.debug('disabledAccounts: ', disabledAccounts);
-    return disabledAccounts.filter(Boolean);
-  }
-
-  private async getAvailableAccount() {
-    const disabledAccounts = this.getBlockedAccountIds();
-    const account = await this.prismaService.account.findMany({
-      where: {
-        status: statusMap.ENABLE,
-        NOT: {
-          id: { in: disabledAccounts },
-        },
-      },
-      take: 10,
-    });
-
-    if (!account || account.length === 0) {
-      throw new Error('暂无可用读书账号!');
-    }
-
-    return account[Math.floor(Math.random() * account.length)];
-  }
-
-  async getMpArticles(
-    mpId: string,
-    page = 1,
-    retryCount = 3,
-  ): Promise<Awaited<ReturnType<WereadService['getMpArticles']>>> {
-    void mpId;
-    void page;
-    void retryCount;
-    throw new Error('旧微信读书文章接口已停用。');
   }
 
   async refreshMpArticlesAndUpdateFeed(
@@ -1235,12 +1073,7 @@ export class TrpcService {
       (feed) => this.refreshArticles(feed, page, route, trigger),
       (feed) => {
         route = resolveCollectionRoute(feed);
-        return (
-          route.channel === 'wechat2rss' ||
-          route.channel === 'public-album' ||
-          route.channel === 'owner-web-search' ||
-          route.channel === 'owner-weread-latest'
-        );
+        return route.channel === 'wechat2rss';
       },
     );
   }
@@ -1608,14 +1441,6 @@ export class TrpcService {
     }));
   }
 
-  async collectPublicAlbums(input: { mpId: string; albumIds: string[] }) {
-    return this.recordCollectionResult(
-      input.mpId,
-      () => this.collectionService.collectPublicAlbums(input),
-      true,
-    );
-  }
-
   private async incrementalCollection<T>(
     mpId: string,
     collect: (feed: Feed) => Promise<T>,
@@ -1814,14 +1639,6 @@ export class TrpcService {
     trigger: 'local-manual' | 'scheduled' | 'public',
   ) {
     const mpId = feed.id;
-    if (route.channel === 'owner-weread-latest') {
-      if (page !== 1) throw new Error('读书最新篇来源不提供分页');
-      return this.collectionService.collectOwnerWereadLatest(mpId, trigger);
-    }
-    if (route.channel === 'owner-web-search') {
-      if (page !== 1) return this.unavailableCollection();
-      return this.collectionService.collectOwnerSearch(mpId);
-    }
     if (route.channel === 'wechat2rss') {
       if (page !== 1) return this.unavailableCollection();
       return this.collectionService.collectWechat2RssRecent({
@@ -1830,21 +1647,10 @@ export class TrpcService {
         trigger,
       });
     }
-    if (route.channel === 'public-album') {
-      const albumIds = parseBoundAlbumIds(feed.publicAlbumIds);
-      if (!albumIds) return this.unavailableAlbums();
-      return this.collectionService.collectPublicAlbums({ mpId, albumIds });
-    }
     return this.unavailableCollection(
       route.selectedBy === 'invalid'
         ? '后台来源配置无效，本次未更新。'
         : '该订阅暂无可用后台来源，本次未更新。',
-    );
-  }
-
-  private unavailableAlbums() {
-    return this.unavailableCollection(
-      '所选公开合集通道缺少有效的合集绑定，本次未采集。请在本机重新绑定合集。',
     );
   }
 
@@ -1882,7 +1688,7 @@ export class TrpcService {
     return this.recordCollectionResult(
       mpId,
       (feed) => this.collectHistory(feed),
-      (feed) => resolveCollectionRoute(feed).channel === 'public-album',
+      false,
     );
   }
 
@@ -1892,14 +1698,6 @@ export class TrpcService {
       return this.unavailableCollection(
         '订阅前历史查询尚未通过私有实例验证；已有本地历史保留。',
       );
-    if (route.channel === 'public-album') {
-      const albumIds = parseBoundAlbumIds(feed.publicAlbumIds);
-      if (!albumIds) return this.unavailableAlbums();
-      return this.collectionService.collectPublicAlbums({
-        mpId: feed.id,
-        albumIds,
-      });
-    }
     return this.unavailableCollection();
   }
 
@@ -1972,28 +1770,10 @@ export class TrpcService {
     }
   }
 
-  async getMpInfo(
-    url: string,
-  ): Promise<Awaited<ReturnType<WereadService['getMpInfo']>>> {
-    void url;
-    throw new Error('旧微信读书订阅入口已停用；请使用私有实例添加订阅。');
-  }
-
   /** Read-only source selection. Configuration is not evidence of live coverage. */
   subscriptionAddCapability(source?: SubscriptionAddSource) {
-    if (source !== undefined && !['native', 'wechat2rss'].includes(source))
+    if (source !== undefined && source !== 'wechat2rss')
       throw new TRPCError({ code: 'BAD_REQUEST', message: '新增来源无效。' });
-    const native = {
-      source: 'native' as const,
-      available: !!this.subscriptionDiscovery,
-      requiresAccount: true,
-      code: this.subscriptionDiscovery
-        ? 'NATIVE_DIRECTORY_VALIDATION'
-        : 'NATIVE_SOURCE_UNAVAILABLE',
-      message: this.subscriptionDiscovery
-        ? '选择正常Web登录账号并提交公众号文章链接；本次点击验证候选目录，通过后添加并读取最近10篇。遇限制停止，不自动切换账号或重试。'
-        : '本机目录验证来源未注册；本次不会切换到其他来源。',
-    };
     const paid = {
       source: 'wechat2rss' as const,
       available: false,
@@ -2018,62 +1798,13 @@ export class TrpcService {
         paid.message = 'Wechat2RSS 私有配置无效；本次未请求来源或切换配置。';
       }
     }
-    const selected = source || (native.available ? 'native' : 'wechat2rss');
     return {
-      ...(selected === 'native' ? native : paid),
-      // Repair remains a separate native operation, independent of add selection.
-      existingRepairAvailable: !!this.subscriptionDiscovery?.repairExisting,
-      sources: [native, paid],
+      ...paid,
+      sources: [paid],
     };
   }
 
   private readonly activeSubscriptionAdds = new Set<string>();
-
-  async repairExistingSubscription(
-    ...input: Parameters<TrpcService['repairExistingSubscriptionOwned']>
-  ) {
-    return withChannelExecution(
-      'wechat',
-      () => this.repairExistingSubscriptionOwned(...input),
-      undefined,
-      await taskDatabaseFor(this.prismaService),
-    );
-  }
-  private async repairExistingSubscriptionOwned(
-    feedId: string,
-    accountId: string,
-    isLocal = false,
-  ) {
-    if (!isLocal)
-      throw new TRPCError({
-        code: 'FORBIDDEN',
-        message: '订阅来源修复只能在服务器本机操作。',
-      });
-    if (!this.subscriptionDiscovery?.repairExisting)
-      return subscriptionDiscoveryUnavailable('SOURCE_UNAVAILABLE');
-    const account = await this.prismaService.account.findUnique({
-      where: { id: accountId },
-      select: { id: true, status: true },
-    });
-    if (!account || account.status !== 1)
-      return subscriptionDiscoveryUnavailable('ACCOUNT_UNAVAILABLE');
-    if (this.activeSubscriptionAdds.has(accountId))
-      throw new TRPCError({
-        code: 'CONFLICT',
-        message: '所选账号已有订阅验证进行中，本次未发送目录请求。',
-      });
-    this.activeSubscriptionAdds.add(accountId);
-    try {
-      return await repairNativeSubscription(
-        this.prismaService,
-        this.subscriptionDiscovery,
-        { feedId, accountId, trigger: 'local-manual-repair' },
-        () => createVerifiedSqliteBackup({ allowMysqlSkip: true }),
-      );
-    } finally {
-      this.activeSubscriptionAdds.delete(accountId);
-    }
-  }
 
   async addSubscriptionFromArticle(
     ...input: Parameters<TrpcService['addSubscriptionFromArticleOwned']>
@@ -2093,6 +1824,8 @@ export class TrpcService {
     fastAccepted = false,
     singleDownload = false,
   ) {
+    void accountId;
+    void isLocal;
     const capability = this.subscriptionAddCapability(source);
     if (!capability.available)
       throw new TRPCError({
@@ -2107,37 +1840,6 @@ export class TrpcService {
         code: 'BAD_REQUEST',
         message: '请输入有效的公开 HTTPS 微信公众号文章链接，不包含认证参数。',
       });
-    }
-    if (capability.source === 'native' && this.subscriptionDiscovery) {
-      if (!isLocal)
-        throw new TRPCError({
-          code: 'FORBIDDEN',
-          message: '公众号目录验证只能在服务器本机操作。',
-        });
-      if (!accountId || !/^\d{1,20}$/.test(accountId))
-        return subscriptionDiscoveryUnavailable('ACCOUNT_UNAVAILABLE');
-      const account = await this.prismaService.account.findUnique({
-        where: { id: accountId },
-        select: { id: true, status: true },
-      });
-      if (!account || account.status !== 1)
-        return subscriptionDiscoveryUnavailable('ACCOUNT_UNAVAILABLE');
-      if (this.activeSubscriptionAdds.has(accountId))
-        throw new TRPCError({
-          code: 'CONFLICT',
-          message: '所选账号已有公众号添加进行中，本次未发送目录请求。',
-        });
-      this.activeSubscriptionAdds.add(accountId);
-      try {
-        return await addNativeSubscription(
-          this.prismaService,
-          this.subscriptionDiscovery,
-          { articleUrl: url, accountId, trigger: 'local-manual-add' },
-          () => createVerifiedSqliteBackup({ allowMysqlSkip: true }),
-        );
-      } finally {
-        this.activeSubscriptionAdds.delete(accountId);
-      }
     }
     // 上游受理前未知公众号 ID；不同文章链接也可能竞争同一 Feed。
     // 复用进程内锁串行付费添加，在备份及可能收费的请求前拒绝并发。
@@ -2840,141 +2542,6 @@ export class TrpcService {
         message:
           '公众号已保留，首次缓存读取未完成；稍后使用原更新按钮只读缓存，不重新提交新增。',
       };
-    }
-  }
-
-  async createLoginUrl(): Promise<
-    Awaited<ReturnType<WereadService['createLoginUrl']>>
-  > {
-    return this.wereadService.createLoginUrl();
-  }
-
-  private savedLogins = new Map<
-    string,
-    Promise<{
-      message: string;
-      terminal: boolean;
-      vid: number;
-      username: string;
-      saved: boolean;
-      searchSessionUpdated: boolean;
-    }>
-  >();
-
-  async getLoginResult(id: string): Promise<{
-    message: string;
-    terminal: boolean;
-    saved: boolean;
-    searchSessionUpdated: boolean;
-    vid?: number;
-    username?: string;
-  }> {
-    if (this.savedLogins.has(id)) return this.savedLogins.get(id)!;
-    const result = await this.wereadService.getLoginResult(id);
-    if (!result.vid || !result.token)
-      return {
-        message: result.message,
-        terminal: result.terminal,
-        saved: false,
-        searchSessionUpdated: false,
-      };
-    if (this.savedLogins.has(id)) return this.savedLogins.get(id)!;
-    const save = (async () => {
-      await createVerifiedSqliteBackup({ allowMysqlSkip: true });
-      const accountId = String(result.vid);
-      const old = await this.prismaService.account.findUnique({
-        where: { id: accountId },
-      });
-      let prior: any = {};
-      try {
-        prior = JSON.parse(old?.token || '{}');
-      } catch {
-        /* Backups retain legacy raw token. */
-      }
-      const freshWebToken = JSON.parse(result.token!);
-      const mergedToken = { ...prior, ...freshWebToken };
-      // A new Web login must not inherit a stale refresh token from a prior
-      // session when the new login response did not issue one.
-      if (!Object.prototype.hasOwnProperty.call(freshWebToken, 'wr_rt'))
-        delete mergedToken.wr_rt;
-      const token = JSON.stringify(mergedToken);
-      const username = old?.name || result.username || `WeRead_${result.vid}`;
-      await this.prismaService.account.upsert({
-        where: { id: accountId },
-        create: { id: accountId, name: username, token, status: 1 },
-        update: { token, status: 1 },
-      });
-      let searchSessionUpdated = false;
-      // Only the explicitly bound owner can replace this account's search
-      // session. Old sessions, states and all original-access stops remain.
-      const configFile = process.env.OWNER_SEARCH_CONFIG_FILE;
-      if (configFile && result.webSession) {
-        ownerSessionCookie(result.webSession, accountId);
-        const lockFile = configFile + '.native-login.lock';
-        const lock = await fs.open(lockFile, 'wx', 0o600);
-        try {
-          const raw = await fs.readFile(configFile, 'utf8');
-          const config = JSON.parse(raw);
-          const bindings = Object.values(config.feeds || {}).filter(
-            (v: any) => v.ownerVid === accountId,
-          ) as any[];
-          // Keep the native login server-side for an explicit account-page
-          // binding, including a selected owner not yet bound to this feed.
-          const sessionFile = await saveNativeAccountSession(
-            configFile,
-            result.webSession,
-          );
-          if (result.profile) {
-            // Failure to cache optional profile metadata must not discard a
-            // confirmed login; UI then explicitly reports nickname unavailable.
-            await saveNativeAccountProfile(
-              configFile,
-              result.profile,
-              result.webSession,
-            ).catch(() => undefined);
-          }
-          if (bindings.length) {
-            const key = createHash('sha256')
-              .update(JSON.stringify(result.webSession))
-              .digest('hex')
-              .slice(0, 24);
-            for (const binding of bindings) binding.sessionFile = sessionFile;
-            const history = configFile + `.before-native-${key}`;
-            try {
-              await fs.writeFile(history, raw, { flag: 'wx', mode: 0o600 });
-            } catch (e: any) {
-              if (e.code !== 'EEXIST') throw e;
-            }
-            const pending = configFile + '.native-login.pending';
-            await fs.writeFile(pending, JSON.stringify(config), {
-              flag: 'wx',
-              mode: 0o600,
-            });
-            await fs.rename(pending, configFile);
-            searchSessionUpdated = true;
-          }
-        } finally {
-          await lock.close();
-          await fs.unlink(lockFile);
-        }
-      }
-      return {
-        message: '',
-        terminal: true,
-        vid: result.vid!,
-        username,
-        saved: true,
-        searchSessionUpdated,
-      };
-    })();
-    this.savedLogins.set(id, save);
-    try {
-      return await save;
-    } catch {
-      this.savedLogins.delete(id);
-      throw new Error(
-        '读书登录已确认，但账号或搜索会话保存未完成；未发取文请求，请检查本地保存错误。',
-      );
     }
   }
 }

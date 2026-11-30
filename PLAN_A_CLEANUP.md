@@ -52,10 +52,11 @@
   - 实测记录（2026-11-30）：新增 `apps/server/src/collection/local-media-store.ts` 与 `/media/` 静态路由，公众号与小红书采集写库与导出链路全部切为本地文件存储；运行 `apps/server/scripts/migrate-base64-media.cjs` 迁移完成并执行 `VACUUM`（耗时 0.61s），`feeds`（14）、`articles`（2245，含正文 850，全文检索索引 1841）、`xhs_creators`（3）、`xhs_notes`（322，含正文 187）全部零丢失，共剥离 4227 处 Base64 引用为 3276 个去重本地文件（公众号 2547 个 / 604.76 MB，小红书 729 个 / 86.57 MB），`wewe-rss.db` 由 **1,100.93 MB** 压缩至 **13.50 MB**，`PRAGMA integrity_check` 为 `ok`；实测迁移后公众号（9 图）与小红书（4 图）离线/Obsidian 导出零网络请求正确带上本地图片；新增 `daily-sqlite-backup.ts` 改为每日至多 1 份冷备（自动保留最近 7 份，当日复用不重复拷贝），解除 `space-budget-exceeded` 的 503 禁写；清空 `apps/server/data/backups` 原有 8.63 GB 冗余旧备份并生成当日冷备 `daily-2026-11-30.db`（13.50 MB），完整保留安全底牌 `apps/server/data/wewe-rss.db.pre-cleanup-20261129.bak`（1,100.93 MB）；`pnpm build:server` 与 `pnpm build:web` 均零报错。
 
 ### 阶段 3：清理历史遗留代码与仓库垃圾
-- [ ] 清理根目录垃圾与大体积旧物：`output-*.private.log`、`recent_files*.txt`、`%SystemDrive%/`、`a053-preserved-sogou-20261030/`、`portable-build/`、`WeWe-RSS-Portable-v2.6.1.zip`（409 MB）、`output/` 中临时演练文件。
-- [ ] 清理 `.local-releases/` 中 50+ 历史发布副本与 `scripts/local-release/` 过度设计的发布校验脚本。
-- [ ] 清理后端死代码：移除不再使用的 WeRead 抓取/搜狗/公开合集（`public-album`）/浏览器扩展任务/未注册的旧 `XHS_SOURCE` 死路径、冗余的围栏测试（`*.spec.ts` / `scripts/*.test.cjs` 仅保留核心回归测试），并精简过时的 `docs/` 交接文档。
-- [ ] 确认 `pnpm build:server` 与 `pnpm build:web` 零报错。
+- [x] 清理根目录垃圾与大体积旧物：`output-*.private.log`、`recent_files*.txt`、`%SystemDrive%/`、`a053-preserved-sogou-20261030/`、`portable-build/`、`WeWe-RSS-Portable-v2.6.1.zip`（409 MB）、`output/` 中临时演练文件。
+- [x] 清理 `.local-releases/` 中 50+ 历史发布副本与 `scripts/local-release/` 过度设计的发布校验脚本。
+- [x] 清理后端死代码：移除不再使用的 WeRead 抓取/搜狗/公开合集（`public-album`）/浏览器扩展任务/未注册的旧 `XHS_SOURCE` 死路径、冗余的围栏测试（`*.spec.ts` / `scripts/*.test.cjs` 仅保留核心回归测试），并精简过时的 `docs/` 交接文档。
+- [x] 确认 `pnpm build:server` 与 `pnpm build:web` 零报错。
+  - 实测记录（2026-11-30）：清理根目录 28 个日志与 `recent_*files*.txt`、`%SystemDrive%/`、`a053-preserved-sogou-20261030/`（43.3 MB）、`portable-build/`（357.6 MB）、`WeWe-RSS-Portable-v2.6.1.zip`（390.8 MB）、`output/` 与 `apps/output/`（15.44 GB）、`.local-releases/` 全部 281 个历史发布副本（27.46 GB，并执行 `git worktree prune`），合计释放磁盘空间约 **43.6 GB**（C 盘可用空间由 25.78 GB 增至 69.40 GB）；`scripts/local-release/` 移除 138 个过度设计发布/校验脚本，仅保留运行期依赖的 `project-writer-gate.cjs` 与 `guarded-prisma.cjs`；移除后端 `src/weread/`、`owner-*`、`weread-*`、`public-album`、`browser-task*`、`browser-article-tasks`、`article-manual-dom`、`browser-dom-adapter`、未注册旧 `XHS_SOURCE` 死路径、不可达旧维护/快照模块、前端对应死页面（`OwnerVerificationNotice` / `legacy-accounts` / `public-albums` / `prototypes/`）及 `extensions/`，精简 `scripts/`、`apps/server/scripts/`、冗余围栏测试（仅保留 29 个后端核心单测与 8 个核心脚本测试）和 `docs/`（由 216 份精简为 7 份有效文档）；完整保留 Wechat2RSS、小红书采集、本地/Obsidian 导出、全部数据库表及前端可用页面；`pnpm build:server` 与 `pnpm build:web` 均零报错通过。
 
 ### 阶段 4：标准启动脚本 + 端到端实测验证
 - [ ] 将 `启动WeWe-RSS.bat` 改为标准直接启动（检查 Docker/18080 Wechat2RSS → 启动当前构建的 `apps/server/dist/main.js` 监听 `127.0.0.1:4000` → 打开浏览器），彻底告别 `.local-releases` 套壳。

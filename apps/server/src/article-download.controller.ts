@@ -32,15 +32,12 @@ import { exportSourceFromFeed } from './article-export-source';
 import { pickArticleDirectory } from './article-folder-picker';
 import { privateOnlineMode } from './private-access';
 import { PrismaService } from './prisma/prisma.service';
-import { ProviderArticle } from './collection/subscription-provider';
 import { prepareWechat2RssSingleDownload } from './wechat2rss-single-download';
 import { TrpcService } from './trpc/trpc.service';
 import {
   singleCachePending,
   Wechat2RssSingleTasks,
 } from './wechat2rss-single-tasks';
-import { BrowserTaskBroker, BrowserTaskError } from './browser-task';
-import { BrowserArticleTasks } from './browser-article-tasks';
 import { XiaohongshuService } from './collection/xiaohongshu.service';
 import { XhsSubscriptionService } from './collection/xhs-subscription.service';
 import {
@@ -56,12 +53,10 @@ import {
 
 @Controller('download')
 export class ArticleDownloadController implements OnModuleDestroy {
-  private readonly browserTasks: BrowserArticleTasks;
   private readonly singleTasks?: Wechat2RssSingleTasks;
   constructor(
     private readonly config: ConfigService,
     @Optional() private readonly prisma?: PrismaService,
-    @Optional() browserBroker?: BrowserTaskBroker,
     @Optional() private readonly xiaohongshu?: XiaohongshuService,
     @Optional()
     @Inject(XHS_SINGLE_SOURCE)
@@ -121,11 +116,6 @@ export class ArticleDownloadController implements OnModuleDestroy {
         }
       },
     );
-    // Default AppModule supplies no broker. An explicitly approved short-lived
-    // opt-in root supplies the same configured broker to both controllers.
-    this.browserTasks = new BrowserArticleTasks(
-      browserBroker || new BrowserTaskBroker(),
-    );
     if (subscriptionQueue) {
       this.singleTasks = new Wechat2RssSingleTasks(
         () => {
@@ -164,7 +154,6 @@ export class ArticleDownloadController implements OnModuleDestroy {
     }
   }
   onModuleDestroy() {
-    this.browserTasks.close();
     this.singleTasks?.close();
   }
   private running = false;
@@ -608,118 +597,6 @@ export class ArticleDownloadController implements OnModuleDestroy {
       .update(String(req.headers.authorization || ''))
       .digest('hex');
   }
-  private taskFailure(error: unknown, res: Res) {
-    const code =
-      error instanceof BrowserTaskError
-        ? error.code
-        : error instanceof ArticleDownloadError
-          ? 'TARGET_INVALID'
-          : 'BROWSER_TASK_FAILED';
-    return res
-      .status(
-        error instanceof BrowserTaskError ||
-          error instanceof ArticleDownloadError
-          ? error.status
-          : 500,
-      )
-      .json({
-        code,
-        message:
-          code === 'SAVE_DIRECTORY_CHANGED'
-            ? '保存目录已改变，本次任务不能写入新目录。请取消任务，重新确认目录并取得新的接收许可后创建任务。'
-            : code === 'DIRECTORY_PICK_REQUIRED'
-              ? '请先选择本次保存目录，再创建官方文章接收任务。'
-              : '官方文章接收任务未完成；未请求原文，也未改变订阅停止状态。',
-      });
-  }
-  @Get('article/browser-task')
-  browserTaskCapability(@Request() req: Req, @Response() res: Res) {
-    if (!this.authorized(req, res, false)) return;
-    res.setHeader('Cache-Control', 'private, no-store');
-    return res.json({
-      ...this.browserTasks.capability(),
-      available: false,
-      code: 'WECHAT2RSS_ONLY',
-    });
-  }
-  @Post('article/browser-task')
-  async browserTaskIssue(
-    @Body() body: { url?: unknown; pickToken?: unknown },
-    @Request() req: Req,
-    @Response() res: Res,
-  ) {
-    if (!this.authorized(req, res, true)) return;
-    return this.wechat2RssOnly(res);
-  }
-  @Get('article/browser-task/:taskId')
-  browserTaskStatus(
-    @Param('taskId') taskId: string,
-    @Request() req: Req,
-    @Response() res: Res,
-  ) {
-    if (!this.authorized(req, res, false)) return;
-    res.setHeader('Cache-Control', 'private, no-store');
-    try {
-      return res.json(this.browserTasks.status(taskId, this.taskOwner(req)));
-    } catch (error) {
-      return this.taskFailure(error, res);
-    }
-  }
-  @Post('article/browser-task/:taskId/cancel')
-  browserTaskCancel(
-    @Param('taskId') taskId: string,
-    @Body() body: unknown,
-    @Request() req: Req,
-    @Response() res: Res,
-  ) {
-    if (!this.authorized(req, res, true)) return;
-    res.setHeader('Cache-Control', 'private, no-store');
-    try {
-      if (
-        !body ||
-        typeof body !== 'object' ||
-        Array.isArray(body) ||
-        Object.keys(body).length
-      )
-        throw new BrowserTaskError('INPUT_SCHEMA', 400);
-      return res
-        .status(200)
-        .json(this.browserTasks.cancel(taskId, this.taskOwner(req)));
-    } catch (error) {
-      return this.taskFailure(error, res);
-    }
-  }
-  @Post('article/browser-task/:taskId/save')
-  async browserTaskSave(
-    @Param('taskId') taskId: string,
-    @Body() body: { pickToken?: unknown },
-    @Request() req: Req,
-    @Response() res: Res,
-  ) {
-    if (!this.authorized(req, res, true)) return;
-    return this.wechat2RssOnly(res);
-  }
-
-  /** Retained internal hook explicitly rejects alternate-source completions. */
-  async saveVerifiedArticle(
-    article: ProviderArticle,
-    body: { url?: unknown; pickToken?: unknown },
-    req: Req,
-    res: Res,
-    directoryPickConfirmed = false,
-  ) {
-    void directoryPickConfirmed;
-    if (!this.authorized(req, res, true)) return;
-    return this.wechat2RssOnly(res);
-  }
-
-  private wechat2RssOnly(res: Res) {
-    return res.status(409).json({
-      code: 'WECHAT2RSS_ONLY',
-      message:
-        '公众号单篇下载仅使用 Wechat2RSS 缓存；不接收其他渠道正文，未保存。',
-    });
-  }
 
   @Post('article/xiaohongshu/cache-export')
   @HttpCode(200)
@@ -875,13 +752,7 @@ export class ArticleDownloadController implements OnModuleDestroy {
         body.creatorId,
         noteId,
       );
-      return this.saveArticle(
-        { pickToken: body.pickToken },
-        req,
-        res,
-        undefined,
-        prepare,
-      );
+      return this.saveArticle({ pickToken: body.pickToken }, req, res, prepare);
     } catch (error) {
       return this.failure(error, res);
     }
@@ -1074,7 +945,6 @@ export class ArticleDownloadController implements OnModuleDestroy {
     body: { url?: unknown; pickToken?: unknown },
     req: Req,
     res: Res,
-    verified?: { article: ProviderArticle; directoryPickConfirmed?: boolean },
     cachedPrepare?: (directory: string) => Promise<{
       articleId: string;
       title: string;
@@ -1100,7 +970,6 @@ export class ArticleDownloadController implements OnModuleDestroy {
       const url = cachedPrepare ? undefined : downloadArticleUrl(body?.url);
       this.running = true;
       locked = true;
-      if (verified) return this.wechat2RssOnly(res);
       const store = this.localStore(cachedPrepare ? 'xiaohongshu' : 'wechat');
       const grant = cachedPrepare ? this.xhsPickerGrant : this.pickerGrant;
       if (
