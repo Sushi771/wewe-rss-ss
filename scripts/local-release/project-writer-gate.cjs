@@ -1,5 +1,6 @@
 // A bounded project/database instance lease. Never infers a remote outcome.
-// Stale leases are retained for an exact, trusted stop receipt; PID absence is insufficient.
+// A lease whose owner process has exited (PID gone or reused with another start
+// time) is retired on the next start; a live owner always blocks a second writer.
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
@@ -91,6 +92,75 @@ function self() {
   globalThis[Symbol.for('wewe.project-writer-self.v1')] = result;
   return result;
 }
+// Returns true only when the recorded owner process is provably gone: either no
+// process has that PID, or the PID was reused by a process with another start time.
+function ownerGone(record) {
+  if (!record || !Number.isInteger(record.pid) || record.pid <= 0) return false;
+  if (record.pid === process.pid) return false;
+  try {
+    process.kill(record.pid, 0);
+  } catch (error) {
+    if (error && error.code === 'ESRCH') return true;
+    if (!error || error.code !== 'EPERM') return false;
+  }
+  if (process.platform !== 'win32' || typeof record.startUtc !== 'string')
+    return false;
+  try {
+    const exe = path.join(
+      process.env.SystemRoot || 'C:\\Windows',
+      'System32/WindowsPowerShell/v1.0/powershell.exe',
+    );
+    const out = execFileSync(
+      exe,
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `$p=Get-Process -Id ${record.pid} -ErrorAction SilentlyContinue;if($p){$p.StartTime.ToUniversalTime().ToString('o')}`,
+      ],
+      { encoding: 'utf8', timeout: 5000, windowsHide: true, maxBuffer: 65536 },
+    ).trim();
+    return !out || out !== record.startUtc;
+  } catch {
+    return false;
+  }
+}
+// A lease left behind by a crashed/killed process (e.g. closed console window)
+// must not block every later start forever. Live owners are never displaced.
+function retireDeadOwnerLease(file) {
+  let raw;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    return error && error.code === 'ENOENT';
+  }
+  let record;
+  try {
+    record = JSON.parse(raw);
+  } catch {
+    return false;
+  }
+  if (!ownerGone(record)) return false;
+  try {
+    if (fs.readFileSync(file, 'utf8') !== raw) return false;
+    fs.unlinkSync(file);
+    console.warn(
+      `[ProjectWriterGate] Removed stale writer lease of exited pid ${record.pid}`,
+    );
+    return true;
+  } catch (error) {
+    return error && error.code === 'ENOENT';
+  }
+}
+function openLease(file) {
+  try {
+    return fs.openSync(file, 'wx', 0o600);
+  } catch (error) {
+    if (!error || error.code !== 'EEXIST' || !retireDeadOwnerLease(file))
+      throw error;
+    return fs.openSync(file, 'wx', 0o600);
+  }
+}
 function acquire(database, mode) {
   const b = binding(database),
     old = leases.get(b.databaseIdentity);
@@ -108,7 +178,7 @@ function acquire(database, mode) {
     acquiredAt: Date.now(),
   };
   const raw = JSON.stringify(record);
-  const fd = fs.openSync(b.file, 'wx', 0o600);
+  const fd = openLease(b.file);
   try {
     fs.writeFileSync(fd, raw);
     fs.fsyncSync(fd);

@@ -12,8 +12,9 @@
   },
   "scripts": {
     "dev": "pnpm run --parallel dev",
-    "build:server": "pnpm --filter server build",
-    "build:web": "pnpm --filter web build",
+    "build:shared": "pnpm --filter @wewe-rss/shared build",
+    "build:server": "pnpm --filter @wewe-rss/shared build && pnpm --filter server build",
+    "build:web": "pnpm --filter @wewe-rss/shared build && pnpm --filter web build",
     "start:server": "pnpm --filter server start:prod",
     "start:web": "pnpm --filter web start",
     "fmt": "prettier --write .",

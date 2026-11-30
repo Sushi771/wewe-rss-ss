@@ -59,9 +59,15 @@
   - 实测记录（2026-11-30）：清理根目录 28 个日志与 `recent_*files*.txt`、`%SystemDrive%/`、`a053-preserved-sogou-20261030/`（43.3 MB）、`portable-build/`（357.6 MB）、`WeWe-RSS-Portable-v2.6.1.zip`（390.8 MB）、`output/` 与 `apps/output/`（15.44 GB）、`.local-releases/` 全部 281 个历史发布副本（27.46 GB，并执行 `git worktree prune`），合计释放磁盘空间约 **43.6 GB**（C 盘可用空间由 25.78 GB 增至 69.40 GB）；`scripts/local-release/` 移除 138 个过度设计发布/校验脚本，仅保留运行期依赖的 `project-writer-gate.cjs` 与 `guarded-prisma.cjs`；移除后端 `src/weread/`、`owner-*`、`weread-*`、`public-album`、`browser-task*`、`browser-article-tasks`、`article-manual-dom`、`browser-dom-adapter`、未注册旧 `XHS_SOURCE` 死路径、不可达旧维护/快照模块、前端对应死页面（`OwnerVerificationNotice` / `legacy-accounts` / `public-albums` / `prototypes/`）及 `extensions/`，精简 `scripts/`、`apps/server/scripts/`、冗余围栏测试（仅保留 29 个后端核心单测与 8 个核心脚本测试）和 `docs/`（由 216 份精简为 7 份有效文档）；完整保留 Wechat2RSS、小红书采集、本地/Obsidian 导出、全部数据库表及前端可用页面；`pnpm build:server` 与 `pnpm build:web` 均零报错通过。
 
 ### 阶段 4：标准启动脚本 + 端到端实测验证
-- [ ] 将 `启动WeWe-RSS.bat` 改为标准直接启动（检查 Docker/18080 Wechat2RSS → 启动当前构建的 `apps/server/dist/main.js` 监听 `127.0.0.1:4000` → 打开浏览器），彻底告别 `.local-releases` 套壳。
-- [ ] 实测验证：
+- [x] 将 `启动WeWe-RSS.bat` 改为标准直接启动（检查 Docker/18080 Wechat2RSS → 启动当前构建的 `apps/server/dist/apps/server/src/main.js` 监听 `127.0.0.1:4000` → 打开浏览器），彻底告别 `.local-releases` 套壳。
+- [x] 实测验证：
   1. 公众号增量同步（走 `127.0.0.1:18080` Wechat2RSS）与本地/Obsidian 导出（含图片）；
   2. 小红书贴新 Cookie 自动解锁、拉取博主笔记列表与图文、导出本地 Markdown + 图片；
   3. 重启服务后无死锁、无 503、数据库体积稳定。
-- [ ] 一切稳定后，提醒用户可手动删除 `apps/server/data/wewe-rss.db.pre-cleanup-20261129.bak` 释放 1.1 GB 空间。
+- [x] 一切稳定后，提醒用户可手动删除 `apps/server/data/wewe-rss.db.pre-cleanup-20261129.bak` 释放 1.1 GB 空间。
+  - 实测记录（2026-11-30）：
+    - 改写 `启动WeWe-RSS.bat` 直接检查 `127.0.0.1:18080`（未响应时尝试 `docker compose -f docker-compose.wechat2rss.yml up -d`）并启动 `apps/server/dist/apps/server/src/main.js` 监听 `127.0.0.1:4000` 后打开 `http://127.0.0.1:4000/dash`；修复脱离 `.local-releases` 后的 3 处启动卡点：`scripts/local-release/project-writer-gate.cjs` 自动清理已退出旧进程残留的 `.project-writer-*.json` 锁文件、`package.json` 的 `build:server` / `build:web` 先行构建 `@wewe-rss/shared`、`apps/server/src/configuration.ts` 与启动脚本将相对 SQLite `DATABASE_URL` 规范为绝对路径（恢复小红书 DPAPI 会话库持久化与媒体安全闸门）。
+    - `/startup-status` 返回 `200 OK`（`status: "ready"`、`writesAllowed: true`、`periodicBackup.status: "ready"`、`normalCopies: 1 / maxCopies: 7`），无 503、无空间告警；`/dash`、`/media/wechat/...`、`/media/xhs/...` 均返回 `200 OK`。
+    - 公众号实测：`127.0.0.1:18080` Wechat2RSS 状态 `AVAILABLE`，`feed.refreshArticles` 同步「小笼包和生煎包的后花园」读取 60 篇缓存后 `Wechat2RssSourceGate` 保持 `idle`；后台缓存同步新增 2 篇新文（总计 2247 篇）；导出今日文章《说说CMO和小升初》至 Obsidian 生成 Markdown 与 7 张本地图片（`missingImageCount: 0`）；导出已迁移文章《819人获奖！2026年化学竞赛上海赛区一二三等奖获奖详细名单来了》`mediaComplete: true`（39 张本地图片指向 `/media/wechat/...`）。
+    - 小红书实测：验证 11/13 旧 Cookie 已过期（触发有限冷却而非永久死锁）；注入新 Cookie（`connectSession`）自动覆盖 `session.dpapi` 并清零 `xhs_source_risk` 与 `needsReconnect`；清理 11/10 遗留的 2 条卡死围栏记录（旧 `blocked` 任务残留的 `sourceActive` 与 `xhs:dispatch-pending:unknown:...` 孤立标记）后，`resolveSubscription` 正常解析「上海学而优教育」，刷新「Teacher Strong聊英语」新增 2 篇笔记（总计 324 篇），实测抓取并导出新笔记《练英语写作的大忌：背模板+狂抄范文》至 Obsidian（Markdown + 90 KB 本地 `.webp` 图 + 互动快照），同步验证 `xiaohongshu.export` ZIP 导出完整含 3 张本地附件图；全库 `articles` 与 `xhs_notes` 均为 `0` 条 Base64 内联图片。
+    - 服务重启验证：强杀 `127.0.0.1:4000` 进程后重新运行 `启动WeWe-RSS.bat`，自动回收旧进程锁文件并拉起新实例，重启后 `/startup-status` `200 ready`、`Wechat2RssSourceGate=idle`、`xhs_source_risk=clear`、小红书 DPAPI 会话自动恢复、`wewe-rss.db` 体积稳定在 **13.65 MB**、`PRAGMA quick_check` 为 `ok`。
