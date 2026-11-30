@@ -540,7 +540,9 @@ export class XiaohongshuService {
       orderBy: [{ publishTime: 'desc' }, { id: 'asc' }],
       select: {
         ...cachedNoteMetadataSelect,
-        creator: { select: { displayName: true, groupId: true } },
+        creator: {
+          select: { displayName: true, groupId: true, externalAuthorId: true },
+        },
       },
     });
     const matched: typeof candidates = [];
@@ -658,6 +660,7 @@ export class XiaohongshuService {
         .map((note) => ({
           id: note.id,
           creatorId: note.creatorId,
+          externalAuthorId: note.creator.externalAuthorId,
           creatorName: note.creator.displayName,
           groupId: note.creator.groupId,
           title: note.title,

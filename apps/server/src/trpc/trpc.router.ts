@@ -1679,7 +1679,34 @@ export class TrpcRouter {
       .mutation(({ input }) => this.xhs.remove(input.id)),
     notes: this.trpcService.protectedProcedure
       .input(xhsNoteFilterSchema)
-      .query(({ input }) => this.xhs.notes(input.creatorId, input)),
+      .query(async ({ input }) => {
+        const result = await this.xhs.notes(input.creatorId, input);
+        return {
+          ...result,
+          items: result.items.map(({ externalAuthorId, ...item }) => {
+            let originalUrl: string | undefined;
+            if (this.xhsRuntime && externalAuthorId) {
+              try {
+                const tuple = JSON.parse(item.id);
+                if (
+                  Array.isArray(tuple) &&
+                  tuple.length === 3 &&
+                  typeof tuple[2] === 'string'
+                ) {
+                  const cached = this.xhsRuntime.cachedOriginalLink(
+                    externalAuthorId,
+                    tuple[2],
+                  );
+                  if (cached?.state === 'ready') originalUrl = cached.url;
+                }
+              } catch {
+                // Disconnected or uncached: frontend prepares on demand.
+              }
+            }
+            return { ...item, originalUrl };
+          }),
+        };
+      }),
     engagement: this.trpcService.protectedProcedure
       .input(
         z

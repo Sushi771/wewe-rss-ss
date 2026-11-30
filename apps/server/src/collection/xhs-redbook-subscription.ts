@@ -147,11 +147,15 @@ export class RedbookSubscriptionAdapter implements XhsSubscriptionSource {
     const author = this.authors.get(authorId);
     if (!author || author.expiresAt <= this.now()) {
       this.rebuildCursors.delete(authorId);
-      const resolved = await this.resolve(
-        `https://www.xiaohongshu.com/user/profile/${authorId}`,
-      );
-      if (resolved.author.id !== authorId)
-        throw new XhsSubscriptionError('XHS_AUTHOR_MISMATCH');
+      if (forOriginalLink) {
+        this.restoreDefaultAuthorAccess(authorId);
+      } else {
+        const resolved = await this.resolve(
+          `https://www.xiaohongshu.com/user/profile/${authorId}`,
+        );
+        if (resolved.author.id !== authorId)
+          throw new XhsSubscriptionError('XHS_AUTHOR_MISMATCH');
+      }
     }
     if (!noteId) return;
     const key = JSON.stringify([authorId, noteId]);

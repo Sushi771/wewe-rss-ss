@@ -1,4 +1,3 @@
-import { ChannelTaskControls } from './channel-task-controls';
 import XhsBatchLocalCancellation from '@web/components/XhsBatchLocalCancellation';
 import XhsMemoryConnection from '@web/components/XhsMemoryConnection';
 import { toast } from 'sonner';
@@ -1038,6 +1037,13 @@ export default function Xiaohongshu() {
     run(async () => {
       if (!batchChecked || !capability.data?.canRefresh) return;
       stopRequested.current = false;
+      if (
+        batchRef.current &&
+        ['complete', 'stopped', 'cancelled'].includes(batchRef.current.state)
+      ) {
+        forgetTerminalBatch(window.localStorage, batchRef.current);
+        rememberBatch(null);
+      }
       const ids = (creators.data?.items || [])
         .filter((creator) => creator.enabled)
         .map((creator) => creator.id);
@@ -1469,7 +1475,6 @@ export default function Xiaohongshu() {
   };
   return (
     <main className="feed-workspace" aria-label="小红书博主与笔记管理">
-      <ChannelTaskControls channel="xiaohongshu" />
       <div className="feed-source-controls flex shrink-0 items-center gap-2 border-b border-neutral-200 px-3 py-2 dark:border-neutral-700">
         {current && (
           <XhsCreatorAvatar
@@ -1968,13 +1973,25 @@ export default function Xiaohongshu() {
               isDisabled={
                 busy ||
                 !batchChecked ||
-                !!batch ||
+                (!!batch &&
+                  !['complete', 'stopped', 'cancelled'].includes(
+                    batch.state,
+                  )) ||
                 !current?.enabled ||
                 !capability.data?.canRefresh
               }
               onPress={() =>
                 run(async () => {
                   stopRequested.current = false;
+                  if (
+                    batchRef.current &&
+                    ['complete', 'stopped', 'cancelled'].includes(
+                      batchRef.current.state,
+                    )
+                  ) {
+                    forgetTerminalBatch(window.localStorage, batchRef.current);
+                    rememberBatch(null);
+                  }
                   if (current) await updateCreator(current.id, 'recent');
                 })
               }
@@ -1987,7 +2004,10 @@ export default function Xiaohongshu() {
               isDisabled={
                 busy ||
                 !batchChecked ||
-                !!batch ||
+                (!!batch &&
+                  !['complete', 'stopped', 'cancelled'].includes(
+                    batch.state,
+                  )) ||
                 !capability.data?.canRefresh ||
                 !creators.data?.items.some((creator) => creator.enabled)
               }
@@ -2705,6 +2725,9 @@ export default function Xiaohongshu() {
                   noteId={note.id}
                   title={note.title}
                   author={!creatorId ? note.creatorName : undefined}
+                  initialUrl={
+                    (note as typeof note & { originalUrl?: string }).originalUrl
+                  }
                   prepare={prepareOriginalLink}
                   onConfigure={showSourceSettings}
                 />
@@ -2748,15 +2771,17 @@ export default function Xiaohongshu() {
                   className="xhs-note-status"
                   title={noteArchiveStatus(note)}
                 >
-                  {{
-                    pending: '尚未尝试',
-                    complete: '基础数据已取得',
-                    missing: '基础字段未取得',
-                    skipped: '已跳过',
-                    needs_review: '需核对',
-                  }[note.basicStatus] ?? '尚未尝试'}
-                  {' · '}
-                  {note.status === 'complete' ? '已归档' : '媒体未归档'}{' '}
+                  {note.status === 'complete'
+                    ? '已归档'
+                    : `${
+                        {
+                          pending: '待采集',
+                          complete: '基础已取',
+                          missing: '基础待补',
+                          skipped: '已跳过',
+                          needs_review: '需核对',
+                        }[note.basicStatus] ?? '待采集'
+                      } · 媒体未归档`}{' '}
                   <button
                     type="button"
                     onClick={() =>
