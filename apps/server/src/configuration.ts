@@ -62,9 +62,7 @@ const configuration = () => {
       mode: feedMode,
       updateDelayTime,
       enableCleanHtml,
-      obsidianPath:
-        process.env.OBSIDIAN_PATH ||
-        'C:\\Users\\ss\\Documents\\Obsidian Vault\\公众号的文章（待分类）',
+      obsidianPath: process.env.OBSIDIAN_PATH || '',
     },
     database: {
       type: databaseType,
