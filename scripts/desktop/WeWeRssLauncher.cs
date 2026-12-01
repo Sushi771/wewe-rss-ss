@@ -53,6 +53,43 @@ namespace WeWeRssDesktop
 
         [DllImport("user32.dll")]
         public static extern bool AllowSetForegroundWindow(int dwProcessId);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        public static extern bool BringWindowToTop(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+        [DllImport("kernel32.dll")]
+        public static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetThreadDesktop(uint threadId);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern bool GetUserObjectInformation(IntPtr hObj, int nIndex, StringBuilder pvInfo, int nLength, out int lpnLengthNeeded);
+
+        public static string GetCurrentDesktopName()
+        {
+            try
+            {
+                IntPtr hDesk = GetThreadDesktop(GetCurrentThreadId());
+                if (hDesk == IntPtr.Zero) return "Default";
+                StringBuilder sb = new StringBuilder(256);
+                int needed;
+                if (GetUserObjectInformation(hDesk, 2, sb, sb.Capacity, out needed) && sb.Length > 0)
+                {
+                    return sb.ToString();
+                }
+            }
+            catch
+            {
+            }
+            return "Default";
+        }
     }
 
     internal sealed class DesktopConfig
@@ -146,7 +183,9 @@ namespace WeWeRssDesktop
             cfg.DefaultDashUrl = baseUrl + "/dash";
             cfg.XhsDashUrl = baseUrl + "/dash/xiaohongshu";
             cfg.DatabaseUrlFromEnvFile = envDbUrl;
-            cfg.InstanceHash = ComputeShortHash(repoRoot.ToLowerInvariant());
+            cfg.InstanceHash = ComputeShortHash(
+                repoRoot.ToLowerInvariant() + "|" + NativeMethods.GetCurrentDesktopName().ToLowerInvariant()
+            );
             return cfg;
         }
 
@@ -745,15 +784,41 @@ namespace WeWeRssDesktop
 
             if (found != IntPtr.Zero)
             {
-                if (NativeMethods.IsIconic(found))
+                IntPtr fg = NativeMethods.GetForegroundWindow();
+                uint fgThread = 0;
+                uint curThread = NativeMethods.GetCurrentThreadId();
+                uint dummyPid;
+                if (fg != IntPtr.Zero)
                 {
-                    NativeMethods.ShowWindow(found, NativeMethods.SW_RESTORE);
+                    fgThread = NativeMethods.GetWindowThreadProcessId(fg, out dummyPid);
                 }
-                else
+
+                bool attached = false;
+                if (fgThread != 0 && fgThread != curThread)
                 {
-                    NativeMethods.ShowWindow(found, NativeMethods.SW_SHOW);
+                    attached = NativeMethods.AttachThreadInput(curThread, fgThread, true);
                 }
-                NativeMethods.SetForegroundWindow(found);
+                try
+                {
+                    if (NativeMethods.IsIconic(found))
+                    {
+                        NativeMethods.ShowWindow(found, NativeMethods.SW_RESTORE);
+                    }
+                    else
+                    {
+                        NativeMethods.ShowWindow(found, NativeMethods.SW_SHOW);
+                    }
+                    NativeMethods.BringWindowToTop(found);
+                    NativeMethods.SetForegroundWindow(found);
+                }
+                finally
+                {
+                    if (attached)
+                    {
+                        NativeMethods.AttachThreadInput(curThread, fgThread, false);
+                    }
+                }
+                WriteLog("[desktop] Brought existing WeWe-RSS window to foreground.");
                 return true;
             }
             return false;
@@ -766,6 +831,7 @@ namespace WeWeRssDesktop
             {
                 try
                 {
+                    WriteLog(string.Format("[desktop] Opening app window via {0}: {1}", Path.GetFileName(browser), url));
                     ProcessStartInfo psi = new ProcessStartInfo();
                     psi.FileName = browser;
                     psi.Arguments = string.Format(
@@ -774,11 +840,13 @@ namespace WeWeRssDesktop
                         QuoteArg(_config.BrowserProfileDir)
                     );
                     psi.UseShellExecute = false;
+                    psi.WindowStyle = ProcessWindowStyle.Normal;
                     Process.Start(psi);
                     return;
                 }
-                catch
+                catch (Exception ex)
                 {
+                    WriteLog("[desktop] Failed to open app-mode browser, falling back to default browser: " + ex.Message);
                 }
             }
 
