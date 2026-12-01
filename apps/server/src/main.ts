@@ -98,6 +98,7 @@ async function bootstrap() {
   });
   app.setBaseViewsDir(join(process.cwd(), 'client'));
   app.setViewEngine('hbs');
+  app.disable('view cache');
 
   if (isProd) {
     app.enable('trust proxy');

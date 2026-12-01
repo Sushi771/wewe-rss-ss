@@ -1,4 +1,11 @@
-import { Controller, Get, Response, Render, Query } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Header,
+  Response,
+  Render,
+  Query,
+} from '@nestjs/common';
 import { fetchAllowedImage } from './collection/image-fetch';
 import { AppService } from './app.service';
 import { ConfigService } from '@nestjs/config';
@@ -44,6 +51,7 @@ export class AppController {
   }
 
   @Get('/dash*')
+  @Header('Cache-Control', 'no-store')
   @Render('index.hbs')
   dashRender() {
     const { originUrl: weweRssServerOriginUrl } =
