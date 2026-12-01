@@ -23,7 +23,6 @@ import { ConfigurationType } from '@server/configuration';
 import { Feed, Item } from 'feed';
 import got, { Got } from 'got';
 import { load } from 'cheerio';
-import { minify } from 'html-minifier';
 import { LRUCache } from 'lru-cache';
 import pMap from '@cjs-exporter/p-map';
 import { BODY_UNAVAILABLE_MESSAGE } from '../collection/article-page';
@@ -327,6 +326,7 @@ export class FeedsService implements OnApplicationBootstrap, OnModuleDestroy {
       '<style> .rich_media_content {overflow: hidden;color: #222;font-size: 17px;word-wrap: break-word;-webkit-hyphens: auto;-ms-hyphens: auto;hyphens: auto;text-align: justify;position: relative;z-index: 0;}.rich_media_content {font-size: 18px;}</style>' +
       html;
 
+    const { minify } = await import('html-minifier');
     const result = minify(content, {
       removeAttributeQuotes: true,
       collapseWhitespace: true,

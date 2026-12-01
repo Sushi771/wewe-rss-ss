@@ -97,6 +97,10 @@ async function bootstrap() {
     immutable: true,
   });
   app.setBaseViewsDir(join(process.cwd(), 'client'));
+  // Register hbs directly so esbuild bundles it and avoids slow lazy node_modules loading on first /dash request.
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const hbs = require('hbs');
+  app.engine('hbs', hbs.__express);
   app.setViewEngine('hbs');
   app.disable('view cache');
 
@@ -111,20 +115,6 @@ async function bootstrap() {
   const trpc = app.get(TrpcRouter);
   trpc.applyMiddleware(app);
 
-  try {
-    const recovered = await defaultWechat2RssSourceGate().recoverOnStartup();
-    if (recovered) {
-      console.log(
-        '[Wechat2RssSourceGate] Recovered stale pending/cooldown state to idle on startup',
-      );
-    }
-  } catch (err) {
-    console.warn(
-      '[Wechat2RssSourceGate] Startup recovery skipped:',
-      (err as Error)?.message,
-    );
-  }
-
   await app.listen(port, host);
   let closed = false;
   app.getHttpServer().once('close', () => {
@@ -132,10 +122,29 @@ async function bootstrap() {
     stopDailySqliteBackup();
   });
   process.once('exit', stopDailySqliteBackup);
+  console.log(`Server is running at http://${host}:${port}`);
+
+  // Run non-blocking startup housekeeping after HTTP is ready so desktop launch stays instant.
+  void defaultWechat2RssSourceGate()
+    .recoverOnStartup()
+    .then((recovered) => {
+      if (recovered) {
+        console.log(
+          '[Wechat2RssSourceGate] Recovered stale pending/cooldown state to idle on startup',
+        );
+      }
+    })
+    .catch((err) => {
+      console.warn(
+        '[Wechat2RssSourceGate] Startup recovery skipped:',
+        (err as Error)?.message,
+      );
+    });
+
   await startSnapshotsAfterStartupAudit(async () => {
     if (!closed) startDailySqliteBackup();
   });
-
-  console.log(`Server is running at http://${host}:${port}`);
 }
-bootstrap();
+if (process.env.WEWE_WARMUP_ONLY !== '1') {
+  bootstrap();
+}

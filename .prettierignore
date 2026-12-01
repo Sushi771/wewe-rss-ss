@@ -13,3 +13,4 @@ apps/server/data/
 output/
 .local-releases/
 .playwright-cli/
+.desktop-runtime/

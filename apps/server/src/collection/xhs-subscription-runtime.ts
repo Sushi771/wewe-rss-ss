@@ -129,6 +129,7 @@ type RuntimeOptions = {
   shortLinks?: XhsShortLinkTransport;
   profileParser?: XhsProfileParser;
   requirePersistentRisk?: boolean;
+  deferStartupRestore?: boolean;
 };
 const failure = (code: string): never => {
   throw new XhsSubscriptionError(code);
@@ -991,6 +992,10 @@ export class XhsSubscriptionRuntime
   private startupSessionRestore: Promise<void> = Promise.resolve();
   onModuleInit() {
     this.startupSessionRestore = this.restoreOptedInSession();
+    if (this.options.deferStartupRestore) {
+      void this.startupSessionRestore.catch(() => {});
+      return;
+    }
     return this.startupSessionRestore;
   }
   private async restoreOptedInSession() {
@@ -3035,6 +3040,7 @@ export function createLocalXhsSubscriptionRuntime() {
     vault,
     profileParser: parseXhsProfile,
     requirePersistentRisk: true,
+    deferStartupRestore: true,
   });
   if (database)
     runtime.bindChannelDatabase(() =>

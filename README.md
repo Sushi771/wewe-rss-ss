@@ -41,15 +41,28 @@ cp apps/web/.env.local.example apps/web/.env
 | `OBSIDIAN_PATH` | 本地 Obsidian / Markdown 默认保存目录 |
 | `XHS_SUBSCRIPTION_LIVE_ENABLED` | 设为 `1` 启用小红书本机采集 |
 
-### 3. 构建与启动
+### 3. 一键安装桌面端（推荐 · 类似微信的桌面启动方式）
+Windows 下直接双击根目录的 **`一键安装WeWe-RSS.bat`**（或执行 `pnpm desktop:install`），会自动完成：
+1. 构建前后端及单文件加速包（`apps/server/dist/server.bundle.cjs`）并预热 Node 字节码缓存；
+2. 编译原生无黑框桌面启动器（`.desktop-runtime/WeWe-RSS.exe`）；
+3. 自动在 **桌面** 与 **开始菜单** 创建带专属图标的 **`WeWe-RSS`** 快捷方式并立即启动。
+
+之后每次直接双击桌面图标 **`WeWe-RSS`** 即可秒开：
+* **独立桌面窗口**（无浏览器地址栏与黑框命令行窗口）
+* **系统托盘常驻**（关闭窗口后服务保持后台运行，再次双击桌面图标或点击托盘图标瞬间唤起；右键托盘可打开公众号/小红书管理、重启服务、查看日志或彻底退出）
+* 如需移除桌面快捷方式，双击 `卸载WeWe-RSS桌面快捷方式.bat` 即可（不会删除本地数据库、图片和配置）
+
+管理页面地址：
+* 公众号管理：`http://127.0.0.1:4000/dash/feeds`
+* 小红书管理：`http://127.0.0.1:4000/dash/xiaohongshu`
+
+### 4. 手动构建与启动（可选）
 ```bash
 pnpm install
 pnpm build:server
 pnpm build:web
 ```
-Windows 下直接双击根目录的 `启动WeWe-RSS.bat` 即可自动检测 `Wechat2RSS`、启动 `http://127.0.0.1:4000` 并打开管理页面：
-* 公众号管理：`http://127.0.0.1:4000/dash/feeds`
-* 小红书管理：`http://127.0.0.1:4000/dash/xiaohongshu`
+也可直接双击根目录的 `启动WeWe-RSS.bat` 启动本地服务（已安装桌面端时会自动秒开桌面应用）。
 
 ## 📚 文档
 

@@ -159,3 +159,4 @@ __pycache__/
 /output/
 /apps/output/
 .wechat2rss-refresh-responses/
+.desktop-runtime/

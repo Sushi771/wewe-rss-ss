@@ -67,7 +67,7 @@ export class AppController {
       acceptanceSearchNote: process.env.WEWE_ACCEPTANCE_SEARCH_NOTE || '',
       iconUrl: weweRssServerOriginUrl
         ? `${weweRssServerOriginUrl}/favicon.ico`
-        : 'https://r2-assets.111965.xyz/wewe-rss.png',
+        : '/favicon.ico',
     };
   }
 }

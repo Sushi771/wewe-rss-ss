@@ -42,6 +42,33 @@ function binding(database) {
     file: path.join(path.dirname(real), `.project-writer-${namespace}.json`),
   };
 }
+function computeExecutableHash(execPath) {
+  const cacheDir = process.env.NODE_COMPILE_CACHE;
+  if (cacheDir && process.env.WEWE_DESKTOP_HELPER) {
+    try {
+      const s = fs.lstatSync(execPath, { bigint: true });
+      const key = `${execPath}|${s.size}|${s.mtimeNs}|${s.ino}`;
+      const cacheFile = path.join(cacheDir, 'node-exec-hash.json');
+      if (fs.existsSync(cacheFile)) {
+        const saved = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+        if (saved && saved.key === key && typeof saved.hash === 'string') {
+          return saved.hash;
+        }
+      }
+      const computed = hash(fs.readFileSync(execPath));
+      try {
+        fs.mkdirSync(cacheDir, { recursive: true });
+        fs.writeFileSync(cacheFile, JSON.stringify({ key, hash: computed }));
+      } catch {
+        // Non-fatal cache write failure
+      }
+      return computed;
+    } catch {
+      // Fall through to direct hash
+    }
+  }
+  return hash(fs.readFileSync(execPath));
+}
 function self() {
   const cached = globalThis[Symbol.for('wewe.project-writer-self.v1')];
   if (cached) {
@@ -63,19 +90,33 @@ function self() {
     };
   }
   if (process.platform !== 'win32') return fail();
-  const exe = path.join(
-    process.env.SystemRoot || 'C:\\Windows',
-    'System32/WindowsPowerShell/v1.0/powershell.exe',
-  );
-  const script = `$p=[Diagnostics.Process]::GetProcessById(${process.pid});try{$null=$p.Handle;$c=Get-CimInstance Win32_Process -Filter 'ProcessId=${process.pid}' -ErrorAction Stop;@{pid=$p.Id;startUtc=$p.StartTime.ToUniversalTime().ToString('o');commandLine=$c.CommandLine}|ConvertTo-Json -Compress}finally{$p.Dispose()}`;
-  const r = JSON.parse(
-    execFileSync(exe, ['-NoProfile', '-NonInteractive', '-Command', script], {
+  const helper = process.env.WEWE_DESKTOP_HELPER;
+  let r;
+  if (helper && fs.existsSync(helper)) {
+    const startUtc = execFileSync(helper, ['--pid-start', String(process.pid)], {
       encoding: 'utf8',
-      timeout: 5000,
+      timeout: 3000,
       windowsHide: true,
-      maxBuffer: 65536,
-    }),
-  );
+      maxBuffer: 4096,
+    }).trim();
+    const commandLine =
+      process.env.WEWE_DESKTOP_CMDLINE || process.argv.join(' ');
+    r = { pid: process.pid, startUtc, commandLine };
+  } else {
+    const exe = path.join(
+      process.env.SystemRoot || 'C:\\Windows',
+      'System32/WindowsPowerShell/v1.0/powershell.exe',
+    );
+    const script = `$p=[Diagnostics.Process]::GetProcessById(${process.pid});try{$null=$p.Handle;$c=Get-CimInstance Win32_Process -Filter 'ProcessId=${process.pid}' -ErrorAction Stop;@{pid=$p.Id;startUtc=$p.StartTime.ToUniversalTime().ToString('o');commandLine=$c.CommandLine}|ConvertTo-Json -Compress}finally{$p.Dispose()}`;
+    r = JSON.parse(
+      execFileSync(exe, ['-NoProfile', '-NonInteractive', '-Command', script], {
+        encoding: 'utf8',
+        timeout: 5000,
+        windowsHide: true,
+        maxBuffer: 65536,
+      }),
+    );
+  }
   if (
     r.pid !== process.pid ||
     !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{7}Z$/.test(r.startUtc) ||
@@ -86,7 +127,7 @@ function self() {
   const result = Object.freeze({
     pid: r.pid,
     startUtc: r.startUtc,
-    executableHash: hash(fs.readFileSync(process.execPath)),
+    executableHash: computeExecutableHash(process.execPath),
     commandHash: hash(r.commandLine),
   });
   globalThis[Symbol.for('wewe.project-writer-self.v1')] = result;
@@ -106,6 +147,16 @@ function ownerGone(record) {
   if (process.platform !== 'win32' || typeof record.startUtc !== 'string')
     return false;
   try {
+    const helper = process.env.WEWE_DESKTOP_HELPER;
+    if (helper && fs.existsSync(helper)) {
+      const out = execFileSync(helper, ['--pid-start', String(record.pid)], {
+        encoding: 'utf8',
+        timeout: 3000,
+        windowsHide: true,
+        maxBuffer: 4096,
+      }).trim();
+      return !out || out !== record.startUtc;
+    }
     const exe = path.join(
       process.env.SystemRoot || 'C:\\Windows',
       'System32/WindowsPowerShell/v1.0/powershell.exe',

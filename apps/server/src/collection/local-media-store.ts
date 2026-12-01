@@ -35,6 +35,7 @@ function findServerRoot(): string {
   for (const candidate of [
     process.cwd(),
     path.resolve(process.cwd(), 'apps', 'server'),
+    path.resolve(__dirname, '..'),
     path.resolve(__dirname, '..', '..'),
     path.resolve(__dirname, '..', '..', '..', '..'),
   ]) {
