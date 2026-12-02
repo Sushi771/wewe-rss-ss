@@ -309,9 +309,9 @@ export class XhsSourceRiskStore {
   async begin(_candidate?: { taskId: string; creatorId: string }) {
     void _candidate;
     await this.assertUnboundRoundAdmission();
-    await this.recoverIfStale();
     const owner = randomUUID();
     try {
+      await this.recoverIfStale();
       await this.write(async (tx) => {
         const row = await this.rows(tx);
         if (row.state !== 'clear')

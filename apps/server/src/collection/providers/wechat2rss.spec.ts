@@ -3,6 +3,7 @@ jest.mock('../wechat2rss-source-gate', () => ({
   defaultWechat2RssSourceGate: () => ({
     begin: async () => 'fixture',
     finish: async () => undefined,
+    release: async () => undefined,
   }),
 }));
 

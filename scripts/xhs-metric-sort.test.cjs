@@ -87,7 +87,8 @@ test('page removes comment entry, panel state and query; original prepare/export
     ),
   );
   assert(source.includes('prepareOriginalLink'));
-  assert(source.includes('exportNotes.mutateAsync'));
+  assert(source.includes('utils.client.xiaohongshu.export.mutate'));
+  assert(source.includes('signal: controller.signal'));
   assert(source.indexOf('orderNotes(') < source.indexOf('visibleNotes.slice('));
   assert(source.includes('aria-sort='));
 });

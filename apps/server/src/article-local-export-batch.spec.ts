@@ -157,7 +157,7 @@ describe('actual cached local batch boundary', () => {
       feed: { obsidianPath: root, updateDelayTime: 0 },
     });
     const router = new TrpcRouter(
-      new TrpcService(prisma, config, {} as any, {} as any),
+      new TrpcService(prisma, config, {} as any),
       prisma,
       config,
       {} as any,
@@ -183,7 +183,7 @@ describe('actual cached local batch boundary', () => {
       feed: { obsidianPath: root, updateDelayTime: 0 },
     });
     const router = new TrpcRouter(
-      new TrpcService(prisma, config, {} as any, {} as any),
+      new TrpcService(prisma, config, {} as any),
       prisma,
       config,
       {} as any,
@@ -269,7 +269,7 @@ describe('actual cached local batch boundary', () => {
       feed: { obsidianPath: root, updateDelayTime: 0 },
     });
     const router = new TrpcRouter(
-      new TrpcService(prisma, config, {} as any, {} as any),
+      new TrpcService(prisma, config, {} as any),
       prisma,
       config,
       {} as any,

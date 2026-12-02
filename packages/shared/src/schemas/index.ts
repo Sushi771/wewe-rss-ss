@@ -83,17 +83,3 @@ export const ArticleSchemas = {
     publishTime: z.number(),
   }),
 };
-
-export const PlatformSchemas = {
-  getMpArticles: z.object({
-    mpId: z.string(),
-  }),
-  getMpInfo: z.object({
-    wxsLink: z
-      .string()
-      .refine((v) => v.startsWith('https://mp.weixin.qq.com/s/')),
-  }),
-  getLoginResult: z.object({
-    id: z.string(),
-  }),
-};

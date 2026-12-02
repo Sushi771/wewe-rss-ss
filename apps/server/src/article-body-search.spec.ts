@@ -246,7 +246,7 @@ describe('local body search on actual Prisma SQLite', () => {
         key === 'platform' ? { url: '' } : { updateDelayTime: 0 },
     } as any;
     const caller = new TrpcRouter(
-      new TrpcService(p as any, config, {} as any, {} as any),
+      new TrpcService(p as any, config, {} as any),
       p as any,
       config,
       {} as any,
@@ -300,7 +300,7 @@ describe('local body search on actual Prisma SQLite', () => {
         key === 'platform' ? { url: '' } : { updateDelayTime: 0 },
     } as any;
     const caller = new TrpcRouter(
-      new TrpcService(p as any, config, {} as any, {} as any),
+      new TrpcService(p as any, config, {} as any),
       p as any,
       config,
       {} as any,
@@ -370,7 +370,7 @@ describe('local body search on actual Prisma SQLite', () => {
         key === 'platform' ? { url: '' } : { updateDelayTime: 0 },
     } as any;
     const router = new TrpcRouter(
-      new TrpcService(p as any, config, {} as any, {} as any),
+      new TrpcService(p as any, config, {} as any),
       p as any,
       config,
       {} as any,

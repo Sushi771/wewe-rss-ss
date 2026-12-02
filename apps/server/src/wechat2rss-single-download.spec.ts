@@ -7,6 +7,7 @@ jest.mock('./collection/wechat2rss-source-gate', () => ({
   defaultWechat2RssSourceGate: () => ({
     begin: async () => 'fixture',
     finish: async () => undefined,
+    release: async () => undefined,
   }),
 }));
 import * as registry from './collection/provider-registry';

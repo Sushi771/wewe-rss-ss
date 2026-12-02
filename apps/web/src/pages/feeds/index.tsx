@@ -836,6 +836,18 @@ const Feeds = () => {
       return;
     }
 
+    const escapeXmlAttr = (value: string) =>
+      value
+        .replace(/&/g, '&amp;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&apos;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    const origin = (serverOriginUrl || window.location.origin).replace(
+      /\/$/,
+      '',
+    );
+
     let opmlContent = `<?xml version="1.0" encoding="UTF-8"?>
     <opml version="2.0">
       <head>
@@ -845,19 +857,26 @@ const Feeds = () => {
     `;
 
     feedData?.items.forEach((sub) => {
-      opmlContent += `    <outline text="${sub.mpName}" type="rss" xmlUrl="${window.location.origin}/feeds/${sub.id}.atom" htmlUrl="${window.location.origin}/feeds/${sub.id}.atom"/>\n`;
+      const escapedName = escapeXmlAttr(sub.mpName || '');
+      const feedUrl = escapeXmlAttr(`${origin}/feeds/${sub.id}.atom`);
+      opmlContent += `    <outline text="${escapedName}" type="rss" xmlUrl="${feedUrl}" htmlUrl="${feedUrl}"/>\n`;
     });
 
     opmlContent += `    </body>
     </opml>`;
 
     const blob = new Blob([opmlContent], { type: 'text/xml;charset=utf-8;' });
+    const objectUrl = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.href = URL.createObjectURL(blob);
-    link.download = 'WeWeRSS-All.opml';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    try {
+      link.href = objectUrl;
+      link.download = 'WeWeRSS-All.opml';
+      document.body.appendChild(link);
+      link.click();
+    } finally {
+      link.remove();
+      URL.revokeObjectURL(objectUrl);
+    }
   };
 
   return (

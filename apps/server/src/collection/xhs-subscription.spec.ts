@@ -1135,7 +1135,7 @@ describe('isolated subscription workflow with synthetic SQLite and actual local 
       where: { id: noteKey('note-a') },
     });
     expect(saved.status).toBe('complete');
-    expect(saved.contentHtml).toContain('data:image/png;base64,');
+    expect(saved.contentHtml).toContain('/media/xhs/');
     expect(
       await finish((await service.downloadNotes(request)).taskId),
     ).toMatchObject({ state: 'completed', skipped: 1 });
@@ -1468,7 +1468,7 @@ describe('isolated subscription workflow with synthetic SQLite and actual local 
     // Terminal persistence precedes finally cleanup; wait before the next enqueue.
     await (service as any).lane;
     (source.detail as jest.Mock).mockRejectedValue(
-      new Error('synthetic authentication stop'),
+      new XhsSubscriptionError('XHS_SOURCE_AUTHENTICATION_BLOCKED'),
     );
     const task = await finish(
       (

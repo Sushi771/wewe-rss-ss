@@ -27,8 +27,12 @@ export default function XiaohongshuDownload() {
   const [saved, setSaved] = useState<Saved | null>(null);
   const request = useRef<AbortController | null>(null);
   const api = useCallback(
-    (endpoint: string, body?: unknown, signal?: AbortSignal) =>
-      localDownloadJson(endpoint, {
+    <T = Record<string, unknown>,>(
+      endpoint: string,
+      body?: unknown,
+      signal?: AbortSignal,
+    ) =>
+      localDownloadJson<T>(endpoint, {
         body,
         signal,
         target: 'xiaohongshu',
@@ -40,8 +44,8 @@ export default function XiaohongshuDownload() {
   useEffect(() => {
     const controller = new AbortController();
     void Promise.all([
-      api('/settings', undefined, controller.signal),
-      api('/xiaohongshu/single', undefined, controller.signal),
+      api<Settings>('/settings', undefined, controller.signal),
+      api<Capability>('/xiaohongshu/single', undefined, controller.signal),
     ])
       .then(([preferences, available]) => {
         setSettings(preferences);
@@ -82,7 +86,9 @@ export default function XiaohongshuDownload() {
   };
 
   const choose = async (signal: AbortSignal) => {
-    const result = await api('/directory', {}, signal);
+    const result = await api<
+      Settings & { cancelled?: boolean; pickToken?: string }
+    >('/directory', {}, signal);
     if (result.cancelled) {
       setNotice('已取消选择目录。');
       return null;
@@ -115,7 +121,7 @@ export default function XiaohongshuDownload() {
         if (!selected) return;
         pickToken = selected;
       }
-      const result = await api(
+      const result = await api<Saved & { saved?: boolean }>(
         '/xiaohongshu/single',
         { url: input.href, ...(pickToken ? { pickToken } : {}) },
         signal,
@@ -190,8 +196,8 @@ export default function XiaohongshuDownload() {
                 onPress={() =>
                   void operate(async (signal) => {
                     const [preferences, available] = await Promise.all([
-                      api('/settings', undefined, signal),
-                      api('/xiaohongshu/single', undefined, signal),
+                      api<Settings>('/settings', undefined, signal),
+                      api<Capability>('/xiaohongshu/single', undefined, signal),
                     ]);
                     setSettings(preferences);
                     setCapability(available);
@@ -223,7 +229,11 @@ export default function XiaohongshuDownload() {
                   if (busy) return;
                   void operate(async (signal) => {
                     setSettings(
-                      await api('/settings', { askEveryTime: value }, signal),
+                      await api<Settings>(
+                        '/settings',
+                        { askEveryTime: value },
+                        signal,
+                      ),
                     );
                   });
                 }}

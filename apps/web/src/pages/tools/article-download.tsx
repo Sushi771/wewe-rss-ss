@@ -89,7 +89,11 @@ export default function ArticleDownload({
   const dismissedSingleTasks = useRef(new Set<string>());
 
   const api = useCallback(
-    async (endpoint: string, body?: unknown, signal?: AbortSignal) => {
+    async <T = Record<string, unknown>,>(
+      endpoint: string,
+      body?: unknown,
+      signal?: AbortSignal,
+    ): Promise<T> => {
       const { response, result } = await localDownloadFetch<
         Record<string, unknown>
       >(endpoint, {
@@ -108,14 +112,14 @@ export default function ArticleDownload({
           ),
         );
       }
-      return result as never;
+      return result as T;
     },
     [],
   );
 
   useEffect(() => {
     const controller = new AbortController();
-    void api('/settings', undefined, controller.signal)
+    void api<Settings>('/settings', undefined, controller.signal)
       .then(setSettings)
       .catch((cause) => {
         if (!controller.signal.aborted)
@@ -144,7 +148,7 @@ export default function ArticleDownload({
     const poll = async () => {
       let hasRunningTask = false;
       try {
-        const response = await api(
+        const response = await api<{ tasks?: unknown[] }>(
           '/single-tasks',
           undefined,
           controller.signal,
@@ -243,7 +247,9 @@ export default function ArticleDownload({
   };
 
   const choose = async (signal: AbortSignal) => {
-    const result = await api('/directory', {}, signal);
+    const result = await api<
+      Settings & { cancelled?: boolean; pickToken?: string }
+    >('/directory', {}, signal);
     if (result.cancelled) {
       setNotice('已取消选择路径，未发起文章下载。');
       return null;
@@ -282,11 +288,13 @@ export default function ArticleDownload({
         if (!selected) return;
         pickToken = selected;
       }
-      const result = await api(
-        '',
-        { url: url.trim(), ...(pickToken ? { pickToken } : {}) },
-        signal,
-      );
+      const result = await api<
+        SavedArticle & {
+          pending?: boolean;
+          task?: unknown;
+          saved?: boolean;
+        }
+      >('', { url: url.trim(), ...(pickToken ? { pickToken } : {}) }, signal);
       if (result.pending === true) {
         const task = singleTaskStatus(result.task);
         if (!task) throw new Error('未收到有效的下载任务回执。');
@@ -357,7 +365,9 @@ export default function ArticleDownload({
                 isDisabled={busy}
                 onPress={() =>
                   void operate(async (signal) => {
-                    setSettings(await api('/settings', undefined, signal));
+                    setSettings(
+                      await api<Settings>('/settings', undefined, signal),
+                    );
                   })
                 }
               >
@@ -388,7 +398,11 @@ export default function ArticleDownload({
                       setSettings({ ...previous, askEveryTime: value });
                     try {
                       setSettings(
-                        await api('/settings', { askEveryTime: value }, signal),
+                        await api<Settings>(
+                          '/settings',
+                          { askEveryTime: value },
+                          signal,
+                        ),
                       );
                     } catch (cause) {
                       setSettings(previous);
@@ -494,7 +508,15 @@ export default function ArticleDownload({
                     isDisabled={busy}
                     onPress={() =>
                       void operate(async (signal) => {
-                        const result = await api(
+                        const result = await api<{
+                          taskId: string;
+                          destination: string;
+                          articles: Array<{
+                            articleId: string;
+                            title: string;
+                            publishTime: number;
+                          }>;
+                        }>(
                           '/single-task/' + singleTask.taskId + '/candidates',
                           undefined,
                           signal,

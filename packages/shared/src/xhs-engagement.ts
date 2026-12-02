@@ -1,13 +1,7 @@
 import { z } from 'zod';
 
-export const xhsMetricNames = [
-  'likes',
-  'collects',
-  'shares',
-  'comments',
-] as const;
-export const xhsCreatorMetricNames = ['fans', 'following'] as const;
-export type XhsMetric = (typeof xhsMetricNames)[number];
+const xhsMetricNames = ['likes', 'collects', 'shares', 'comments'] as const;
+const xhsCreatorMetricNames = ['fans', 'following'] as const;
 export type XhsCreatorMetric = (typeof xhsCreatorMetricNames)[number];
 export type XhsMetricSnapshot = {
   values: Record<string, number | null>;

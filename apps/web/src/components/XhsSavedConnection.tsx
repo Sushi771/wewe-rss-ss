@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { getAuthCode } from '@web/utils/auth';
-import { privateOnlineMode } from '@web/utils/env';
+import { privateOnlineMode, serverOriginUrl } from '@web/utils/env';
 import {
   savedSessionRequest,
   savedSessionStatus,
@@ -18,7 +18,7 @@ export default function XhsSavedConnection() {
     setStatusError(false);
     void savedSessionStatus(
       {
-        origin: window.location.origin,
+        origin: serverOriginUrl || window.location.origin,
         privateMode: privateOnlineMode,
         authCode: getAuthCode,
         send: (url, init) => window.fetch(url, init),
@@ -92,7 +92,7 @@ export default function XhsSavedConnection() {
     try {
       const result = await savedSessionRequest(
         {
-          origin: window.location.origin,
+          origin: serverOriginUrl || window.location.origin,
           privateMode: privateOnlineMode,
           authCode: getAuthCode,
           send: (url, init) => window.fetch(url, init),

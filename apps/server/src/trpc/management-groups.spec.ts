@@ -7,10 +7,7 @@ import * as path from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import axios from 'axios';
-import {
-  XiaohongshuService,
-  XhsSource,
-} from '../collection/xiaohongshu.service';
+import { XiaohongshuService } from '../collection/xiaohongshu.service';
 import { TrpcService } from './trpc.service';
 import { TrpcRouter } from './trpc.router';
 import * as backup from '../collection/sqlite-backup';
@@ -68,7 +65,7 @@ describe('single-level platform-scoped management groups (real offline SQLite)',
   };
   const caller = (
     errorMsg: string | null = null,
-    source?: XhsSource,
+    _source?: unknown,
     collection: any = {},
     client: PrismaClient = prisma,
   ) => {
@@ -77,18 +74,12 @@ describe('single-level platform-scoped management groups (real offline SQLite)',
       platform: { url: '' },
       feed: { updateDelayTime: 0 },
     });
-    const service = new TrpcService(
-      client as any,
-      config,
-      {} as any,
-      collection,
-    );
-    const xhs = new XiaohongshuService(client as any, source);
+    const service = new TrpcService(client as any, config, collection);
+    const xhs = new XiaohongshuService(client as any);
     const router = new TrpcRouter(
       service,
       client as any,
       config,
-      {} as any,
       {} as any,
       xhs,
     ).appRouter;
@@ -879,28 +870,21 @@ describe('single-level platform-scoped management groups (real offline SQLite)',
       await moving;
       gate.mockRestore();
     }
-    let reject!: (error: Error) => void;
-    const read = jest.fn(
-      () =>
-        new Promise<never>((_, r) => {
-          reject = r;
+    const { api: refreshApi, xhs: cacheService } = caller();
+    // Cover the retained cache service's per-creator activity lock against
+    // concurrent group moves without requiring the removed legacy source.read path.
+    const active = (cacheService as unknown as { active: Set<string> }).active;
+    active.add('creator-a');
+    try {
+      await expect(
+        refreshApi.xiaohongshu.moveCreators({
+          ids: ['creator-a', 'creator-b'],
+          groupId: null,
         }),
-    );
-    const { api: refreshApi, xhs: cacheService } = caller(null, { read });
-    // This source.read fixture covers the retained cache service's activity lock.
-    // The RPC refresh now starts a separate persistent subscription task.
-    const refresh = cacheService.refresh('creator-a');
-    while (!reject) await new Promise((r) => setTimeout(r, 1));
-    await expect(
-      refreshApi.xiaohongshu.moveCreators({
-        ids: ['creator-a', 'creator-b'],
-        groupId: null,
-      }),
-    ).rejects.toMatchObject({ code: 'CONFLICT' });
-    reject(new Error('offline failure'));
-    await expect(refresh).rejects.toMatchObject({
-      code: 'PRECONDITION_FAILED',
-    });
+      ).rejects.toMatchObject({ code: 'CONFLICT' });
+    } finally {
+      active.delete('creator-a');
+    }
     expect(
       (
         await refreshApi.xiaohongshu.moveCreators({

@@ -40,12 +40,14 @@ export function periodicBackupLines(value?: PeriodicBackupStatus | null) {
   ];
 }
 
+import { serverOriginUrl } from './env';
+
 export const STORAGE_DETAILS_PATH = '/tools/article-download#storage-backup';
 
 export async function readStartupStatus(
   signal: AbortSignal,
 ): Promise<StartupStatus> {
-  const response = await fetch('/startup-status', {
+  const response = await fetch(`${serverOriginUrl || ''}/startup-status`, {
     cache: 'no-store',
     signal,
   });

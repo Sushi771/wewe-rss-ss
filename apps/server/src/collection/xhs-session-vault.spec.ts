@@ -79,11 +79,20 @@ describe('explicit CurrentUser DPAPI envelope (synthetic only)', () => {
     expect(ciphertext.includes(Buffer.from(cookies.a1))).toBe(false);
     expect(ciphertext.includes(Buffer.from(cookies.web_session))).toBe(false);
     expect(await stage('LOAD_INITIAL', () => vault.load())).toEqual(cookies);
-    await expect(
-      stage('DUPLICATE_STORE', () => vault.store(cookies)),
-    ).rejects.toThrow('XHS_VAULT_OPERATION_FAILED');
-    expect(await stage('LOAD_AFTER_DUPLICATE', () => vault.load())).toEqual(
-      cookies,
+    const rotated = {
+      a1: 'synthetic-a1-rotated',
+      web_session: 'synthetic-session-rotated',
+    };
+    await stage('REPLACE_STORE', () => vault.store(rotated));
+    const replacedCiphertext = await fs.readFile(
+      path.join(root, '.wewe-xhs-session', 'session.dpapi'),
+    );
+    expect(replacedCiphertext.includes(Buffer.from(rotated.a1))).toBe(false);
+    expect(replacedCiphertext.includes(Buffer.from(rotated.web_session))).toBe(
+      false,
+    );
+    expect(await stage('LOAD_AFTER_REPLACE', () => vault.load())).toEqual(
+      rotated,
     );
     await stage('DISCONNECT', () => vault.disconnect());
     expect(await stage('FINAL_STATUS', () => vault.status())).toEqual({

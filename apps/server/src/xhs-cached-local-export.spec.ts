@@ -77,7 +77,7 @@ describe('frozen cached XHS export scope without source fallback', () => {
     const source = {
       read: jest.fn().mockRejectedValue(Error('SOURCE_FORBIDDEN')),
     };
-    const service = new XiaohongshuService(db, source as any);
+    const service = new XiaohongshuService(db);
     jest.spyOn(service as any, 'exportEngagement').mockResolvedValue('');
     return {
       rows,
@@ -100,7 +100,6 @@ describe('frozen cached XHS export scope without source fallback', () => {
     const controller = new ArticleDownloadController(
       new ConfigService(),
       f.db,
-      undefined,
       f.service,
     );
     const internal = controller as any;
@@ -188,7 +187,6 @@ describe('frozen cached XHS export scope without source fallback', () => {
     const controller = new ArticleDownloadController(
       new ConfigService(),
       f.db,
-      undefined,
       f.service,
     );
     const internal = controller as any;
@@ -234,7 +232,6 @@ describe('frozen cached XHS export scope without source fallback', () => {
     const controller = new ArticleDownloadController(
       new ConfigService(),
       f.db,
-      undefined,
       f.service,
     );
     const internal = controller as any;
@@ -269,7 +266,6 @@ describe('frozen cached XHS export scope without source fallback', () => {
     const controller = new ArticleDownloadController(
       new ConfigService(),
       f.db,
-      undefined,
       f.service,
     );
     const internal = controller as any;
@@ -304,7 +300,6 @@ describe('frozen cached XHS export scope without source fallback', () => {
     const c = new ArticleDownloadController(
       new ConfigService({ auth: { code: 'synthetic-auth' } }),
       f.db,
-      undefined,
       f.service,
     );
     jest.spyOn(c as any, 'localStore').mockReturnValue(store);

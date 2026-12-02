@@ -16,7 +16,7 @@ import {
 import { PrismaService } from '@server/prisma/prisma.service';
 import { Cron } from '@nestjs/schedule';
 import { TrpcService } from '@server/trpc/trpc.service';
-import { feedMimeTypeMap, feedTypes } from '@server/constants';
+import { feedMimeTypeMap, feedTypes } from '@wewe-rss/shared';
 import { ConfigService } from '@nestjs/config';
 import { Article, Feed as FeedInfo } from '@prisma/client';
 import { ConfigurationType } from '@server/configuration';

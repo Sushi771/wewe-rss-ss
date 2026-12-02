@@ -104,12 +104,7 @@ describe('Shanghai calendar dates, paginated list / summary / CSV (isolated SQLi
       platform: { url: '' },
       feed: {},
     });
-    const service = new TrpcService(
-      prisma as any,
-      config,
-      {} as any,
-      {} as any,
-    );
+    const service = new TrpcService(prisma as any, config, {} as any);
     api = new TrpcRouter(
       service,
       prisma as any,
