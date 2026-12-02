@@ -108,7 +108,9 @@ async function bootstrap() {
     app.enable('trust proxy');
   }
 
+  const configuredOrigin = process.env.SERVER_ORIGIN_URL?.replace(/\/$/, '');
   app.enableCors({
+    origin: configuredOrigin ? [configuredOrigin] : !isProd,
     exposedHeaders: ['authorization'],
   });
 

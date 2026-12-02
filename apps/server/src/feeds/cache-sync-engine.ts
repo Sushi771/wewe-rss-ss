@@ -59,7 +59,7 @@ export type CacheSyncDependencies = {
   mediaEnabled?(): boolean;
   onMediaBlocked?(): Promise<void>;
   mediaStopped?(): boolean;
-  sourceStopped?(): boolean;
+  sourceStopped?(): boolean | Promise<boolean>;
   /** Read-only stored-body fallback when text reconciliation is unavailable. */
   inspectLocalMedia?(
     id: string,
@@ -99,12 +99,42 @@ export class CacheSyncEngine {
   private rerun = false;
   private mediaBusy = false;
   private mediaBlocked = false;
-  private sourceBlocked = false;
+  private sourceBlockedUntil = 0;
   private stopped = false;
   private media = new Map<string, { page: ProviderPage; due: number }>();
   private nextList = 0;
   private listFailures = 0;
   constructor(private readonly deps: CacheSyncDependencies) {}
+  private async isSourceCurrentlyBlocked(now = this.deps.now()) {
+    if (now < this.sourceBlockedUntil) return true;
+    try {
+      return Boolean(await this.deps.sourceStopped?.());
+    } catch {
+      return false;
+    }
+  }
+  private async classifySourceStop(error: unknown, now = this.deps.now()) {
+    const persisted = await this.isSourceCurrentlyBlocked(now);
+    if (
+      error instanceof Wechat2RssRestrictionError ||
+      persisted ||
+      (error instanceof Error &&
+        error.message === 'WECHAT2RSS_SOURCE_STOP_PERSIST_FAILED')
+    ) {
+      this.sourceBlockedUntil = Math.max(this.sourceBlockedUntil, now + 15000);
+      cacheSyncState.state = 'source-blocked';
+      return 'blocked' as const;
+    }
+    if (error instanceof Wechat2RssSourceStoppedError && error.unsent) {
+      return 'busy' as const;
+    }
+    if (isSourceStopped(error)) {
+      this.sourceBlockedUntil = Math.max(this.sourceBlockedUntil, now + 15000);
+      cacheSyncState.state = 'source-blocked';
+      return 'blocked' as const;
+    }
+    return 'none' as const;
+  }
   signal(hashes: Record<string, string>) {
     cacheSyncState.lastSignalAt = new Date(this.deps.now()).toISOString();
     for (const [id, hash] of Object.entries(hashes)) {
@@ -122,9 +152,10 @@ export class CacheSyncEngine {
     this.deps.durableMedia?.close();
   }
   async tick() {
-    if (this.stopped || this.sourceBlocked || this.deps.sourceStopped?.()) {
-      if (this.sourceBlocked || this.deps.sourceStopped?.())
-        cacheSyncState.state = 'source-blocked';
+    const startNow = this.deps.now();
+    const blockedAtStart = await this.isSourceCurrentlyBlocked(startNow);
+    if (this.stopped || blockedAtStart) {
+      if (blockedAtStart) cacheSyncState.state = 'source-blocked';
       return;
     }
     if (this.busy) {
@@ -196,16 +227,24 @@ export class CacheSyncEngine {
           cacheSyncState.lastMetadataAt = new Date(now).toISOString();
           cacheSyncState.state = 'watching-cache';
         } catch (error) {
+          const stopKind = await this.classifySourceStop(error, now);
+          if (stopKind === 'blocked') {
+            cacheSyncState.metadataFailure = cacheFailureDiagnostic(
+              error,
+              'metadata-read',
+              this.deps.now(),
+            );
+            return;
+          }
+          if (stopKind === 'busy') {
+            this.nextList = now + 5000;
+            return;
+          }
           cacheSyncState.metadataFailure = cacheFailureDiagnostic(
             error,
             'metadata-read',
             this.deps.now(),
           );
-          if (isSourceStopped(error) || this.deps.sourceStopped?.()) {
-            this.sourceBlocked = true;
-            cacheSyncState.state = 'source-blocked';
-            return;
-          }
           this.nextList =
             now + Math.min(60000, 5000 * 2 ** Math.min(++this.listFailures, 4));
           cacheSyncState.state = 'upstream-unavailable';
@@ -227,8 +266,7 @@ export class CacheSyncEngine {
       // Finish an account's media attempt before starting the next account.
       await this.runMedia();
       if (
-        this.sourceBlocked ||
-        this.deps.sourceStopped?.() ||
+        (await this.isSourceCurrentlyBlocked(now)) ||
         this.mediaBlocked ||
         this.deps.mediaStopped?.() ||
         (this.media.size > 0 && this.deps.mediaEnabled?.() === false)
@@ -291,10 +329,13 @@ export class CacheSyncEngine {
           cacheSyncState.lastSyncAt = slot.status.lastCacheReadAt;
           await this.runMedia(id);
         } catch (error) {
-          if (isSourceStopped(error) || this.deps.sourceStopped?.()) {
-            this.sourceBlocked = true;
-            cacheSyncState.state = 'source-blocked';
+          const stopKind = await this.classifySourceStop(error, now);
+          if (stopKind === 'blocked') {
             return;
+          }
+          if (stopKind === 'busy') {
+            slot.nextRead = now + 5000;
+            continue;
           }
           slot.status.state = 'unavailable';
           slot.status.failure = cacheFailureDiagnostic(
@@ -310,11 +351,11 @@ export class CacheSyncEngine {
         }
       }
     } finally {
+      const sourceBlockedNow = await this.isSourceCurrentlyBlocked();
       if (!this.deps.textOnly && this.deps.durableMedia && !this.stopped) {
         const allowed = new Set(
           cacheSyncDaytime(this.deps.now()) &&
-            !this.sourceBlocked &&
-            !this.deps.sourceStopped?.() &&
+            !sourceBlockedNow &&
             !cacheSyncState.metadataFailure &&
             this.deps.mediaEnabled?.() !== false &&
             !this.deps.mediaStopped?.()
@@ -328,8 +369,7 @@ export class CacheSyncEngine {
           cacheSyncState.mediaFailure = 'MEDIA_WORKER_UNAVAILABLE';
         });
       }
-      if (this.sourceBlocked || this.deps.sourceStopped?.())
-        cacheSyncState.state = 'source-blocked';
+      if (sourceBlockedNow) cacheSyncState.state = 'source-blocked';
       else if (this.mediaBlocked || this.deps.mediaStopped?.())
         cacheSyncState.state = 'media-blocked';
       cacheSyncState.feeds = [...this.slots.values()].map((slot) => ({
@@ -352,8 +392,7 @@ export class CacheSyncEngine {
   private async runMedia(onlyId?: string) {
     if (
       this.deps.textOnly ||
-      this.sourceBlocked ||
-      this.deps.sourceStopped?.() ||
+      (await this.isSourceCurrentlyBlocked()) ||
       this.mediaBusy ||
       this.mediaBlocked ||
       this.deps.mediaStopped?.() ||
@@ -399,9 +438,13 @@ export class CacheSyncEngine {
         slot.status.state = 'media-pending';
       }
     } catch (error) {
-      if (isSourceStopped(error) || this.deps.sourceStopped?.()) {
-        this.sourceBlocked = true;
-        cacheSyncState.state = 'source-blocked';
+      const stopKind = await this.classifySourceStop(error);
+      if (stopKind === 'blocked') {
+        return;
+      }
+      if (stopKind === 'busy') {
+        job.due = this.deps.now() + 10000;
+        slot.status.state = 'media-pending';
         return;
       }
       job.due = this.deps.now() + 60000;

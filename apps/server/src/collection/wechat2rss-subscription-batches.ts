@@ -23,6 +23,7 @@ import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { subscriptionArticleUrl } from './subscription-add';
 import { batchStorageLock } from './batch-storage-lock';
+import { Wechat2RssSourceStoppedError } from './providers/wechat2rss';
 import {
   activeRefreshScheduleEnabled,
   automaticSubmissionAllowed,
@@ -2183,14 +2184,19 @@ export class Wechat2RssSubscriptionBatches {
     let release: (() => Promise<void>) | undefined;
     let cacheOnlyRun = false;
     try {
-      release = await batchStorageLock(await this.storage());
-      if (!release) return;
       // A cache-only recovery must not wake the shared download consumer.
+      // Run the consumer before acquiring batchStorageLock so single-download
+      // tasks can enqueue without re-entering the non-reentrant lock (BATCH_BUSY).
       cacheOnlyRun = (await this.runnableRecords()).some(
         (record) => record.cacheOnly && live(record),
       );
       if (!cacheOnlyRun) await this.runConsumer();
       if (this.stopped) return;
+      release = await batchStorageLock(await this.storage());
+      if (!release) return;
+      cacheOnlyRun = (await this.runnableRecords()).some(
+        (record) => record.cacheOnly && live(record),
+      );
       const pending = await this.runnableRecords();
       for (const record of pending) await this.releaseSharedRestriction(record);
       const latestRecords = await this.runnableRecords();
@@ -2868,70 +2874,82 @@ export class Wechat2RssSubscriptionBatches {
         }
         return true;
       }
-      let persistence = Promise.resolve();
-      const receipts = await Promise.allSettled(
-        send.map(async (entry) => {
-          let result: BatchOutcome;
-          let cancelBeforeReceipt = false;
-          try {
-            if (
-              entry.retryClaim &&
-              this.now() >=
-                (entry.item.retryDeadlineAt ||
-                  b.createdAt + AUTOMATIC_RETRY_WINDOW)
-            ) {
-              cancelBeforeReceipt = true;
-              result = {
-                state: 'failed',
-                accepted: false,
-                retryable: true,
-                submissionUnknown: false,
-                stopBatch: false,
-                message:
-                  'Preparation deadline crossed before launch; update not sent.',
-              };
-            } else result = await entry.job.submit!();
-          } catch (error) {
-            const code = (error as Error)?.message;
-            if (code === 'WECHAT2RSS_AUTOMATIC_WINDOW_CLOSED') {
-              cancelBeforeReceipt = true;
-              result = {
-                state: 'queued',
-                accepted: false,
-                submissionUnknown: false,
-                stopBatch: false,
-                message: 'Automatic window closed before update request.',
-              };
-            } else
-              result = {
-                state: 'blocked',
-                accepted: false,
-                submissionUnknown: true,
-                submissionFailure: refreshSubmissionFailure(error),
-                stopBatch: code === 'WECHAT2RSS_RATE_LIMITED',
-                sharedRestriction: code === 'WECHAT2RSS_RATE_LIMITED',
-                restrictionKind:
-                  code === 'WECHAT2RSS_RATE_LIMITED' ? 'rate-limit' : undefined,
-                message: 'Update response uncertain; retained without replay.',
-              };
-          }
-          const queued = persistence.then(async () => {
-            if (cancelBeforeReceipt) await entry.job.cancel?.();
-            await this.finishRefresh(
-              b,
-              entry.item,
-              'submit',
-              result,
-              entry.retryClaim,
-            );
-          });
-          persistence = queued.catch(() => {});
-          await queued;
-        }),
-      );
-      await persistence;
-      if (receipts.some((receipt) => receipt.status === 'rejected'))
-        throw new Error('WAVE_RECEIPT_STORAGE_FAILED');
+      // Submit sequentially to match the single-row Wechat2RssSourceGate and prevent
+      // concurrent wave entries from colliding on the gate and triggering false unknown receipts.
+      let receiptStorageFailed = false;
+      for (const entry of send) {
+        if (this.stopped) break;
+        let result: BatchOutcome;
+        let cancelBeforeReceipt = false;
+        try {
+          if (
+            entry.retryClaim &&
+            this.now() >=
+              (entry.item.retryDeadlineAt ||
+                b.createdAt + AUTOMATIC_RETRY_WINDOW)
+          ) {
+            cancelBeforeReceipt = true;
+            result = {
+              state: 'failed',
+              accepted: false,
+              retryable: true,
+              submissionUnknown: false,
+              stopBatch: false,
+              message:
+                'Preparation deadline crossed before launch; update not sent.',
+            };
+          } else result = await entry.job.submit!();
+        } catch (error) {
+          const code = (error as Error)?.message;
+          if (code === 'WECHAT2RSS_AUTOMATIC_WINDOW_CLOSED') {
+            cancelBeforeReceipt = true;
+            result = {
+              state: 'queued',
+              accepted: false,
+              submissionUnknown: false,
+              stopBatch: false,
+              message: 'Automatic window closed before update request.',
+            };
+          } else if (
+            error instanceof Wechat2RssSourceStoppedError &&
+            error.unsent
+          ) {
+            cancelBeforeReceipt = true;
+            result = {
+              state: 'queued',
+              accepted: false,
+              submissionUnknown: false,
+              stopBatch: false,
+              message: '上游源站门控繁忙或暂不可用，未提交；稍后重试。',
+            };
+          } else
+            result = {
+              state: 'blocked',
+              accepted: false,
+              submissionUnknown: true,
+              submissionFailure: refreshSubmissionFailure(error),
+              stopBatch: code === 'WECHAT2RSS_RATE_LIMITED',
+              sharedRestriction: code === 'WECHAT2RSS_RATE_LIMITED',
+              restrictionKind:
+                code === 'WECHAT2RSS_RATE_LIMITED' ? 'rate-limit' : undefined,
+              message: 'Update response uncertain; retained without replay.',
+            };
+        }
+        try {
+          if (cancelBeforeReceipt) await entry.job.cancel?.();
+          await this.finishRefresh(
+            b,
+            entry.item,
+            'submit',
+            result,
+            entry.retryClaim,
+          );
+        } catch {
+          receiptStorageFailed = true;
+        }
+        if (result.sharedRestriction || result.stopBatch) break;
+      }
+      if (receiptStorageFailed) throw new Error('WAVE_RECEIPT_STORAGE_FAILED');
       return true;
     } finally {
       prepared.forEach((entry) => entry.job.release());

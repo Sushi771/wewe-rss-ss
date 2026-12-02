@@ -223,7 +223,7 @@ export function forgetTerminalBatch(
   storage: RefreshStorage,
   batch: PersistentCreatorBatch,
 ) {
-  if (!['complete', 'stopped'].includes(batch.state))
+  if (!['complete', 'stopped', 'cancelled'].includes(batch.state))
     throw new Error('批次尚未结束，不能清除身份。');
   try {
     if (storage.getItem(batchKey) !== batch.id) throw new Error();
@@ -231,6 +231,20 @@ export function forgetTerminalBatch(
   } catch {
     throw new Error('无法清除批次身份，已停止。');
   }
+}
+
+export function reservedBatchItem(batch: PersistentCreatorBatch | null) {
+  if (!batch || batch.state !== 'running') return null;
+  const item = batch.items.find(
+    (entry) => entry.state === 'reserved' && Boolean(entry.operationId),
+  );
+  if (!item || !item.operationId) return null;
+  return {
+    batchId: batch.id,
+    position: item.position,
+    creatorId: item.creatorId,
+    operationId: item.operationId,
+  };
 }
 
 export async function advancePersistentBatch<T extends PersistentCreatorBatch>(

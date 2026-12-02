@@ -2093,15 +2093,20 @@ export class XhsSubscriptionRuntime
         this.clearMemory();
         this.cookies = { ...next };
         this.stored = true;
-        this.stopCode = undefined;
-        this.persistedRisk = undefined;
         this.persistence = {
           autoRestore: restoredPolicy.autoRestore,
           needsReconnect: false,
           restoreFailed: false,
         };
+        // Restoring previously saved cookies must never bypass persisted source risk cooldowns.
         if (this.riskStore) {
-          await this.riskStore.clear();
+          try {
+            const persisted = await this.riskStore.read();
+            this.persistedRisk = persisted;
+            this.stopCode = persisted;
+          } catch {
+            this.stopCode ??= 'XHS_SOURCE_RISK_UNAVAILABLE';
+          }
         }
         this.restoredKnownSession = {
           binding: createHash('sha256').update(randomUUID()).digest('hex'),

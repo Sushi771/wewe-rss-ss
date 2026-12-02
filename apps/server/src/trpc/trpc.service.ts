@@ -31,7 +31,10 @@ import {
 import { readLocalWechat2RssCache } from '../collection/local-cache-reader';
 import { cacheFailureReason } from '../collection/cache-failure';
 import { wechat2RssProvider } from '../collection/provider-registry';
-import { Wechat2RssProvider } from '../collection/providers/wechat2rss';
+import {
+  Wechat2RssProvider,
+  Wechat2RssSourceStoppedError,
+} from '../collection/providers/wechat2rss';
 import {
   assertProviderPage,
   ProviderPage,
@@ -735,11 +738,13 @@ export class TrpcService {
               'accepted',
             );
           } catch (error) {
-            const unsent = [
-              'WECHAT2RSS_AUTOMATIC_WINDOW_CLOSED',
-              'WECHAT2RSS_SUBSCRIPTION_PAUSED',
-              'WECHAT2RSS_SUBSCRIPTION_MISSING',
-            ].includes((error as Error).message);
+            const unsent =
+              [
+                'WECHAT2RSS_AUTOMATIC_WINDOW_CLOSED',
+                'WECHAT2RSS_SUBSCRIPTION_PAUSED',
+                'WECHAT2RSS_SUBSCRIPTION_MISSING',
+              ].includes((error as Error).message) ||
+              (error instanceof Wechat2RssSourceStoppedError && error.unsent);
             await finishRefreshSubmission(
               this.prismaService,
               ticket,

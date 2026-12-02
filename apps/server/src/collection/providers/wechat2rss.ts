@@ -77,7 +77,7 @@ export class Wechat2RssRestrictionError extends Error {
 }
 
 export class Wechat2RssSourceStoppedError extends Error {
-  constructor() {
+  constructor(readonly unsent = false) {
     super('WECHAT2RSS_SOURCE_STOPPED');
   }
 }
@@ -131,7 +131,7 @@ export class Wechat2RssProvider implements SubscriptionProvider {
     const existing = sourceOperations.getStore();
     if (existing) {
       if (existing.gate !== this.sourceGate)
-        throw new Wechat2RssSourceStoppedError();
+        throw new Wechat2RssSourceStoppedError(true);
       return operation();
     }
     return withConfiguredChannelExecution('wechat', () =>
@@ -180,9 +180,9 @@ export class Wechat2RssProvider implements SubscriptionProvider {
     format: 'json' | 'text' = 'json',
   ): Promise<unknown> {
     const context = sourceOperations.getStore();
-    if (!context) throw new Wechat2RssSourceStoppedError();
+    if (!context) throw new Wechat2RssSourceStoppedError(true);
     if (context.requestFailed || context.closing)
-      throw new Wechat2RssSourceStoppedError();
+      throw new Wechat2RssSourceStoppedError(true);
     const url = new URL(path, this.base);
     for (const [key, value] of Object.entries(params))
       url.searchParams.set(key, value);
@@ -198,12 +198,12 @@ export class Wechat2RssProvider implements SubscriptionProvider {
       try {
         context.token = await context.pending;
       } catch {
-        throw new Wechat2RssSourceStoppedError();
+        throw new Wechat2RssSourceStoppedError(true);
       }
     }
     if (context.requestFailed || context.closing || context.inFlight) {
       context.requestFailed = true;
-      throw new Wechat2RssSourceStoppedError();
+      throw new Wechat2RssSourceStoppedError(true);
     }
     context.inFlight = true;
     let releaseInFlight!: () => void;

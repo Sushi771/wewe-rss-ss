@@ -8,11 +8,14 @@ import {
   Query,
   Request,
   Response,
+  UseGuards,
 } from '@nestjs/common';
 import { FeedsService } from './feeds.service';
 import { Response as Res, Request as Req } from 'express';
+import { FeedAuthGuard } from '../http-auth.guard';
 
 @Controller('feeds')
+@UseGuards(FeedAuthGuard)
 export class FeedsController {
   private readonly logger = new Logger(this.constructor.name);
 

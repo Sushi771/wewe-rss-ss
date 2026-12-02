@@ -1,10 +1,11 @@
 import { Module } from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { TrpcModule } from '@server/trpc/trpc.module';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import configuration, { ConfigurationType } from './configuration';
-import { ThrottlerModule } from '@nestjs/throttler';
+import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { ScheduleModule } from '@nestjs/schedule';
 import { FeedsModule } from './feeds/feeds.module';
 import { PrivateAccessController } from './private-access.controller';
@@ -31,8 +32,17 @@ import { PrismaModule } from './prisma/prisma.module';
           config.get<ConfigurationType['throttler']>('throttler');
         return [
           {
-            ttl: 60,
+            ttl: 60_000,
             limit: throttler?.maxRequestPerMinute || 60,
+            skipIf: (context) => {
+              const req = context.switchToHttp().getRequest();
+              const pathname: string = req?.path || '';
+              return (
+                pathname === '/favicon.ico' ||
+                pathname === '/robots.txt' ||
+                pathname.startsWith('/dash')
+              );
+            },
           },
         ];
       },
@@ -44,6 +54,12 @@ import { PrismaModule } from './prisma/prisma.module';
     OfflineExportController,
     ArticleDownloadController,
   ],
-  providers: [AppService],
+  providers: [
+    AppService,
+    {
+      provide: APP_GUARD,
+      useClass: ThrottlerGuard,
+    },
+  ],
 })
 export class AppModule {}

@@ -32,6 +32,7 @@ import {
   privateOnlineMode,
   serverOriginUrl,
 } from '@web/utils/env';
+import { getAuthCode } from '@web/utils/auth';
 import ArticleList from './list';
 import ManagementFolders from '@web/components/ManagementFolders';
 import FeedAvatar from '@web/components/FeedAvatar';
@@ -737,13 +738,20 @@ const Feeds = () => {
     if (selectedIds.length === 0) return;
 
     if (window.confirm(`确定删除选中的 ${selectedIds.length} 个订阅源吗？`)) {
-      await batchDeleteFeeds(selectedIds);
-      toast.success(`成功删除 ${selectedIds.length} 个订阅源`);
-      setSelectedIds([]);
-      setIsManageMode(false);
-      refetchFeedList();
-      if (selectedIds.includes(currentMpId)) {
-        navigate('/dash/feeds');
+      try {
+        await batchDeleteFeeds(selectedIds);
+        toast.success(`成功删除 ${selectedIds.length} 个订阅源`);
+        const deletedCurrent = selectedIds.includes(currentMpId);
+        setSelectedIds([]);
+        setIsManageMode(false);
+        await refetchFeedList();
+        if (deletedCurrent) {
+          navigate('/feeds', { replace: true });
+        }
+      } catch (error) {
+        toast.error(
+          error instanceof Error ? error.message : '批量删除失败，请稍后重试',
+        );
       }
     }
   };
@@ -1729,9 +1737,17 @@ const Feeds = () => {
                         isLoading={isDeleteFeedLoading}
                         onPress={async () => {
                           if (window.confirm('确定删除吗？')) {
-                            await deleteFeed(currentMpInfo.id);
-                            navigate('/dash/feeds');
-                            await refetchFeedList();
+                            try {
+                              await deleteFeed(currentMpInfo.id);
+                              await refetchFeedList();
+                              navigate('/feeds', { replace: true });
+                            } catch (error) {
+                              toast.error(
+                                error instanceof Error
+                                  ? error.message
+                                  : '删除订阅失败，请稍后重试',
+                              );
+                            }
                           }
                         }}
                       >
@@ -2048,8 +2064,14 @@ const Feeds = () => {
               }
               onPress={() => {
                 if (exportFormat === 'zip') {
+                  const baseQuery =
+                    exportScope === 'all' ? 'scope=all' : filteredZipQuery;
+                  const authCode = !privateOnlineMode ? getAuthCode() : '';
+                  const tokenParam = authCode
+                    ? `&token=${encodeURIComponent(authCode)}`
+                    : '';
                   window.location.assign(
-                    `${serverOriginUrl}/download/feed/${id}.zip?${exportScope === 'all' ? 'scope=all' : filteredZipQuery}`,
+                    `${serverOriginUrl}/download/feed/${id}.zip?${baseQuery}${tokenParam}`,
                   );
                 } else
                   void handleBatchExport(

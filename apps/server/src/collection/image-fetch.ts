@@ -191,7 +191,7 @@ export async function fetchAllowedImage(
         // so a single transient image error cannot stall subsequent requests.
         await sourceGate.release(token).catch(() => undefined);
         if (!(error instanceof ImageRequestBlockedError)) {
-          throw new ImageRequestBlockedError(null);
+          throw new ImageRequestTransientError();
         }
       }
     }

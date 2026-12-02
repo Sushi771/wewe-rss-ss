@@ -19,6 +19,7 @@ import {
   readLocalWechat2RssCache,
 } from '../collection/local-cache-reader';
 import { fetchAllowedImage } from '../collection/image-fetch';
+import { defaultWechat2RssSourceGate } from '../collection/wechat2rss-source-gate';
 
 @Injectable()
 export class CacheSyncService
@@ -108,6 +109,15 @@ export class CacheSyncService
           process.env.WECHAT2RSS_CACHE_MEDIA !== '0' && !safety.isBlocked(),
         onMediaBlocked: () => safety.stop(),
         mediaStopped: () => safety.isBlocked(),
+        sourceStopped: async () => {
+          try {
+            return (
+              (await defaultWechat2RssSourceGate().status()).state === 'stopped'
+            );
+          } catch {
+            return false;
+          }
+        },
         list: () => provider.listSubscriptions(),
         localFeeds: async () =>
           (await this.prisma.feed.findMany({ where: { status: 1 } })).filter(

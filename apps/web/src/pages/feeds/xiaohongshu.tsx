@@ -98,6 +98,7 @@ import {
   type PersistentCreatorBatch,
   parsePersistentCreatorBatch,
   parseOptionalPersistentCreatorBatch,
+  reservedBatchItem,
 } from '@web/utils/xiaohongshu-refresh';
 
 type SaveSettings = { directory: string; askEveryTime: boolean };
@@ -276,6 +277,11 @@ export default function Xiaohongshu() {
   const exportBusyRef = useRef(false);
   const [batchStarting, setBatchStarting] = useState(false);
   const batchStartingRef = useRef(false);
+  const [batchAdvancing, setBatchAdvancing] = useState(false);
+  const batchAdvancingRef = useRef(false);
+  const advanceCurrentBatchRef = useRef<
+    (initial: PersistentCreatorBatch) => Promise<void>
+  >(async () => {});
   const [stopping, setStopping] = useState(false);
   const [batch, setBatch] = useState<PersistentCreatorBatch | null>(null);
   const [batchChecked, setBatchChecked] = useState(false);
@@ -659,6 +665,60 @@ export default function Xiaohongshu() {
   }, [currentCreatorTask, activeTaskEntries, creatorTasks]);
   const activeBatchRunning =
     !!batch && !['complete', 'stopped', 'cancelled'].includes(batch.state);
+  const activeReservedBatchItem = useMemo(
+    () => reservedBatchItem(batch),
+    [batch],
+  );
+  const activeReservedBatchKey = activeReservedBatchItem
+    ? `${activeReservedBatchItem.batchId}:${activeReservedBatchItem.position}:${activeReservedBatchItem.operationId}`
+    : '';
+  useEffect(() => {
+    if (!activeReservedBatchKey) return;
+    const reserved = reservedBatchItem(batchRef.current);
+    if (!reserved) return;
+    const controller = new AbortController();
+    let lastInvalidateAt = 0;
+    let lastCompleted = -1;
+    void watchSubscriptionTask({
+      taskId: reserved.operationId,
+      query: (input) => taskApiRef.current.subscriptionApi.task.query(input),
+      signal: controller.signal,
+      onTask: (next) => {
+        const now = Date.now();
+        if (
+          !taskFinished(next) &&
+          next.completed !== lastCompleted &&
+          now - lastInvalidateAt >= 3000
+        ) {
+          lastInvalidateAt = now;
+          lastCompleted = next.completed;
+          void taskApiRef.current.utils.xiaohongshu.list.invalidate();
+          void taskApiRef.current.utils.xiaohongshu.notes.invalidate();
+        }
+        if (taskFinished(next) && !taskSettling(next)) {
+          controller.abort();
+          const latestBatch = batchRef.current;
+          if (
+            !stopRequested.current &&
+            !batchAdvancingRef.current &&
+            latestBatch &&
+            latestBatch.id === reserved.batchId &&
+            latestBatch.state === 'running'
+          ) {
+            void advanceCurrentBatchRef.current(latestBatch).catch((cause) => {
+              toast.error(failureMessage(cause, '批量更新推进失败，请重试。'));
+            });
+          }
+        }
+      },
+      onError: () => {
+        // Keep watching across transient polling failures; user can stop anytime.
+      },
+    });
+    return () => {
+      controller.abort();
+    };
+  }, [activeReservedBatchKey]);
   const creatorNameOf = (id: string) =>
     creatorsListRef.current.find((item) => item.id === id)?.displayName ||
     '博主';
@@ -1062,38 +1122,51 @@ export default function Xiaohongshu() {
         .catch(() => toast.warning('博主列表刷新失败，请稍后刷新页面'));
     });
   const advanceCurrentBatch = async (initial: PersistentCreatorBatch) => {
-    const currentBatch = await advancePersistentBatch(
-      initial,
-      (batchId) =>
-        advanceBatch.mutateAsync({ batchId }).then(parsePersistentCreatorBatch),
-      (batchId) =>
-        utils.xiaohongshu.refreshBatchStatus
-          .fetch({ batchId })
-          .then(parsePersistentCreatorBatch),
-      () => stopRequested.current,
-      rememberBatch,
-    );
-    await Promise.all([
-      utils.xiaohongshu.list.invalidate(),
-      utils.xiaohongshu.notes.invalidate(),
-    ]);
-    if (['complete', 'stopped', 'cancelled'].includes(currentBatch.state)) {
-      forgetTerminalBatch(window.localStorage, currentBatch);
-      rememberBatch(null);
-      const done = currentBatch.items.filter(
-        (item) => item.state === 'complete',
-      ).length;
-      const partial = currentBatch.items.filter(
-        (item) => item.state === 'partial',
-      ).length;
-      if (currentBatch.state === 'complete')
-        toast.success(
-          partial
-            ? `更新结束：完成 ${done} 位，部分完成 ${partial} 位`
-            : `全部更新完成（${done} 位博主）`,
-        );
+    if (batchAdvancingRef.current) return;
+    batchAdvancingRef.current = true;
+    setBatchAdvancing(true);
+    try {
+      const currentBatch = await advancePersistentBatch(
+        initial,
+        (batchId) =>
+          advanceBatch
+            .mutateAsync({ batchId })
+            .then(parsePersistentCreatorBatch),
+        (batchId) =>
+          utils.xiaohongshu.refreshBatchStatus
+            .fetch({ batchId })
+            .then(parsePersistentCreatorBatch),
+        () => stopRequested.current,
+        rememberBatch,
+      );
+      await Promise.all([
+        utils.xiaohongshu.list.invalidate(),
+        utils.xiaohongshu.notes.invalidate(),
+      ]);
+      if (['complete', 'stopped', 'cancelled'].includes(currentBatch.state)) {
+        forgetTerminalBatch(window.localStorage, currentBatch);
+        rememberBatch(null);
+        const done = currentBatch.items.filter(
+          (item) => item.state === 'complete',
+        ).length;
+        const partial = currentBatch.items.filter(
+          (item) => item.state === 'partial',
+        ).length;
+        if (currentBatch.state === 'complete')
+          toast.success(
+            partial
+              ? `更新结束：完成 ${done} 位，部分完成 ${partial} 位`
+              : `全部更新完成（${done} 位博主）`,
+          );
+      } else if (currentBatch.state === 'paused') {
+        toast.warning('全部更新已暂停，可点击继续或停止更新。');
+      }
+    } finally {
+      batchAdvancingRef.current = false;
+      setBatchAdvancing(false);
     }
   };
+  advanceCurrentBatchRef.current = advanceCurrentBatch;
   const handleRefreshAll = () =>
     runScoped(batchStartingRef, setBatchStarting, async () => {
       if (!batchChecked || !capability.data?.canRefresh) return;
@@ -1911,7 +1984,7 @@ export default function Xiaohongshu() {
             {batch && ['running', 'paused'].includes(batch.state) && (
               <>
                 <span className="text-default-500 text-xs">
-                  更新中{' '}
+                  {batch.state === 'paused' ? '已暂停 ' : '更新中 '}
                   {
                     batch.items.filter((item) =>
                       ['complete', 'partial'].includes(item.state),
@@ -1919,6 +1992,25 @@ export default function Xiaohongshu() {
                   }
                   /{batch.items.length}
                 </span>
+                {(batch.state === 'paused' ||
+                  (!activeReservedBatchItem && !batchAdvancing)) && (
+                  <Button
+                    size="sm"
+                    color="primary"
+                    variant="flat"
+                    isDisabled={stopping || batchAdvancing}
+                    onPress={() => {
+                      stopRequested.current = false;
+                      void advanceCurrentBatch(batch).catch((cause) => {
+                        toast.error(
+                          failureMessage(cause, '继续全部更新失败，请重试。'),
+                        );
+                      });
+                    }}
+                  >
+                    继续更新
+                  </Button>
+                )}
                 <Button
                   size="sm"
                   color="warning"

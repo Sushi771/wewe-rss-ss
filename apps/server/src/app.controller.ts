@@ -5,13 +5,16 @@ import {
   Response,
   Render,
   Query,
+  UseGuards,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { fetchAllowedImage } from './collection/image-fetch';
 import { AppService } from './app.service';
 import { ConfigService } from '@nestjs/config';
 import { ConfigurationType } from './configuration';
 import { Response as Res } from 'express';
 import { privateOnlineMode } from './private-access';
+import { HttpAuthGuard } from './http-auth.guard';
 
 @Controller()
 export class AppController {
@@ -40,6 +43,8 @@ export class AppController {
   }
 
   @Get('/proxy/image')
+  @UseGuards(HttpAuthGuard)
+  @Throttle({ default: { ttl: 60_000, limit: 120 } })
   async proxyImage(@Query('url') url: string, @Response() res: Res) {
     try {
       const image = await fetchAllowedImage(url);

@@ -101,13 +101,21 @@ describe('persistent source gate using synthetic responses', () => {
     await reopened.$disconnect();
   });
 
-  it('keeps invalid business response pending across restart', async () => {
+  it('releases the gate after an invalid business response so a restarted provider can recover', async () => {
     const { db, url } = await fixture();
-    const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValue(
-      new Response(JSON.stringify({ err: '', data: 'invalid' }), {
-        status: 200,
-      }),
-    );
+    const fetchMock = jest
+      .spyOn(global, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ err: '', data: 'invalid' }), {
+          status: 200,
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ err: '', data: [], meta: { total: 0 } }),
+          { status: 200 },
+        ),
+      );
     const provider = new Wechat2RssProvider(
       'http://127.0.0.1:18080/',
       'synthetic',
@@ -123,10 +131,8 @@ describe('persistent source gate using synthetic responses', () => {
       'synthetic',
       new Wechat2RssSourceGate(reopened),
     );
-    await expect(restarted.listSubscriptions()).rejects.toThrow(
-      'WECHAT2RSS_SOURCE_STOPPED',
-    );
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await expect(restarted.listSubscriptions()).resolves.toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     await reopened.$disconnect();
   });
 
@@ -227,7 +233,7 @@ describe('persistent source gate using synthetic responses', () => {
     const rows = await db.$queryRaw<
       Array<{ state: string }>
     >`SELECT state FROM Wechat2RssSourceGate WHERE id = 1`;
-    expect(rows).toEqual([{ state: 'pending' }]);
+    expect(rows).toEqual([{ state: 'idle' }]);
     await db.$disconnect();
   });
 
@@ -275,7 +281,7 @@ describe('persistent source gate using synthetic responses', () => {
     await db.$disconnect();
   });
 
-  it('continues after a definite ordinary image failure, while unknown transport remains pending', async () => {
+  it('continues after a definite ordinary image failure and releases gate on transient transport error', async () => {
     const { db } = await fixture();
     const png = Buffer.from(
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aS9sAAAAASUVORK5CYII=',
@@ -290,7 +296,13 @@ describe('persistent source gate using synthetic responses', () => {
           headers: { 'content-type': 'image/png' },
         }),
       )
-      .mockRejectedValueOnce(new Error('synthetic transport failure'));
+      .mockRejectedValueOnce(new Error('synthetic transport failure'))
+      .mockResolvedValueOnce(
+        new Response(png, {
+          status: 200,
+          headers: { 'content-type': 'image/png' },
+        }),
+      );
     const gate = new Wechat2RssSourceGate(db);
     await expect(
       fetchAllowedImage('https://mmbiz.qpic.cn/a', undefined, gate),
@@ -300,15 +312,15 @@ describe('persistent source gate using synthetic responses', () => {
     ).resolves.toMatchObject({ type: 'image/png' });
     await expect(
       fetchAllowedImage('https://mmbiz.qpic.cn/c', undefined, gate),
-    ).rejects.toThrow('IMAGE_REQUEST_BLOCKED');
+    ).rejects.toThrow('IMAGE_REQUEST_TRANSIENT');
     await expect(
       fetchAllowedImage('https://mmbiz.qpic.cn/d', undefined, gate),
-    ).rejects.toThrow('IMAGE_REQUEST_BLOCKED');
-    expect(fetchMock).toHaveBeenCalledTimes(3);
+    ).resolves.toMatchObject({ type: 'image/png' });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
     const rows = await db.$queryRaw<
       Array<{ state: string }>
     >`SELECT state FROM Wechat2RssSourceGate WHERE id = 1`;
-    expect(rows).toEqual([{ state: 'pending' }]);
+    expect(rows).toEqual([{ state: 'idle' }]);
     await db.$disconnect();
   });
 
@@ -351,9 +363,7 @@ describe('persistent source gate using synthetic responses', () => {
       preserveTextOnImageFailure: true,
     });
     expect(archived.imageBlocked).toBe(1);
-    expect(archived.articles[1].contentHtml).toContain(
-      'data:image/png;base64,',
-    );
+    expect(archived.articles[1].contentHtml).toContain('/media/wechat/');
     expect(fetchMock).toHaveBeenCalledTimes(2);
     await db.$disconnect();
   });

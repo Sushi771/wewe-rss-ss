@@ -106,7 +106,10 @@ export function privateAccessGuard(
   if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
     const origin = req.headers.origin;
     const configured = process.env.SERVER_ORIGIN_URL?.replace(/\/$/, '');
-    if (origin && configured && origin !== configured)
+    const host = req.headers.host;
+    const expectedOrigin =
+      configured || (host ? `${req.protocol || 'http'}://${host}` : undefined);
+    if (origin && (!expectedOrigin || origin !== expectedOrigin))
       return res.status(403).send('Origin not allowed');
   }
   next();

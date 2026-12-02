@@ -1,5 +1,13 @@
 import { articleFilterSchema } from '@wewe-rss/shared';
-import { Controller, Get, Param, Query, Response } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Param,
+  Query,
+  Response,
+  UseGuards,
+} from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { Response as Res } from 'express';
 import { createReadStream } from 'node:fs';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
@@ -7,14 +15,17 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { TrpcRouter } from './trpc/trpc.router';
 import { archiveDirectory } from './offline-archive';
+import { HttpAuthGuard } from './http-auth.guard';
 
 // The archive is staged outside the workspace and removed after the response.
 
 @Controller('download')
+@UseGuards(HttpAuthGuard)
 export class OfflineExportController {
   constructor(private readonly router: TrpcRouter) {}
 
   @Get('feed/:id.zip')
+  @Throttle({ default: { ttl: 60_000, limit: 15 } })
   async feedZip(
     @Param('id') id: string,
     @Response() res: Res,
@@ -22,16 +33,16 @@ export class OfflineExportController {
   ) {
     if (!/^MP_WXS_\d{5,15}$/.test(id))
       return res.status(400).send('无效公众号 ID');
+    const queryKeys = Object.keys(query).filter((key) => key !== 'token');
     if (
-      Object.keys(query).some(
+      queryKeys.some(
         (key) =>
           !['scope', 'dateStart', 'dateEnd', 'search', 'group'].includes(key),
       ) ||
       (query.scope !== undefined &&
         query.scope !== 'all' &&
         query.scope !== 'filtered') ||
-      (query.scope !== 'filtered' &&
-        Object.keys(query).some((key) => key !== 'scope'))
+      (query.scope !== 'filtered' && queryKeys.some((key) => key !== 'scope'))
     )
       return res.status(400).send('请选择整号快照或当前筛选范围');
     const filter = articleFilterSchema.safeParse(

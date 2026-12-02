@@ -306,3 +306,46 @@ test('download initial failure ends loading text and offers a working local retr
   assert.ok(nodes.includes('fixture-only'));
   assert.ok(!nodes.includes('保存设置读取失败，请重新读取。'));
 });
+
+test('reservedBatchItem identifies running reserved task and forgetTerminalBatch accepts cancelled batches', () => {
+  const { reservedBatchItem, forgetTerminalBatch } = moduleObject.exports;
+  const id = '33333333-3333-4333-8333-333333333333';
+  const runningBatch = {
+    id,
+    state: 'running',
+    items: [
+      {
+        position: 0,
+        creatorId: 'c1',
+        operationId: 'task-1',
+        state: 'reserved',
+        outcome: null,
+      },
+      {
+        position: 1,
+        creatorId: 'c2',
+        operationId: null,
+        state: 'queued',
+        outcome: null,
+      },
+    ],
+  };
+  assert.deepEqual(reservedBatchItem(runningBatch), {
+    batchId: id,
+    position: 0,
+    creatorId: 'c1',
+    operationId: 'task-1',
+  });
+  assert.equal(reservedBatchItem({ ...runningBatch, state: 'paused' }), null);
+
+  let saved = id;
+  const storage = {
+    getItem: () => saved,
+    removeItem: () => {
+      saved = null;
+    },
+    setItem: () => {},
+  };
+  forgetTerminalBatch(storage, { id, state: 'cancelled', items: [] });
+  assert.equal(saved, null);
+});
