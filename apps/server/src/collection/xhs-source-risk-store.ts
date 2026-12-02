@@ -274,6 +274,11 @@ export class XhsSourceRiskStore {
     }
   }
 
+  async readPendingOwner(): Promise<string | null> {
+    const row = await this.readRawRow(this.db);
+    return row?.state === 'pending' && row.owner ? row.owner : null;
+  }
+
   async read(_candidate?: { taskId: string; creatorId: string }) {
     void _candidate;
     try {

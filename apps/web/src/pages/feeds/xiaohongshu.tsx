@@ -38,7 +38,14 @@ import {
   Spinner,
   Switch,
 } from '@nextui-org/react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MutableRefObject,
+} from 'react';
 import ArticleDateFilter from '@web/components/ArticleDateFilter';
 import { noteArchiveStatus } from '@web/utils/xhs-note-presentation';
 import XhsOriginalLink from '@web/components/XhsOriginalLink';
@@ -66,8 +73,8 @@ import {
   taskFinished,
   canContinueCreatorQueue,
   withCachedExportSummary,
-  batchVideoWarning,
   mayResumeTask,
+  activeRecoveredTasks,
   preferredRecoveredTask,
   canAdoptRecoveredTask,
   taskNextStep,
@@ -97,6 +104,13 @@ type SaveSettings = { directory: string; askEveryTime: boolean };
 type DirectoryChoice = SaveSettings & {
   cancelled?: boolean;
   pickToken?: string;
+};
+type CreatorTaskEntry = {
+  taskId: string;
+  creatorId: string;
+  task: SubscriptionTask;
+  targetDirectory?: string;
+  cancelling?: boolean;
 };
 const localApi = async <T,>(
   endpoint: string,
@@ -167,7 +181,6 @@ export default function Xiaohongshu() {
   const queuedDownloads = useRef<
     Array<{ creatorId: string; noteIds: string[]; confirmedDirectory?: string }>
   >([]);
-  const batchPartialCreators = useRef<string[]>([]);
   const nextDownloadRef = useRef<
     (job: {
       creatorId: string;
@@ -175,7 +188,6 @@ export default function Xiaohongshu() {
       confirmedDirectory?: string;
     }) => Promise<void>
   >(async () => {});
-  const [taskCreatorId, setTaskCreatorId] = useState('');
   const [loadedCount, setLoadedCount] = useState(20);
   const [exportOpen, setExportOpen] = useState(false);
   const [exportScope, setExportScope] = useState<
@@ -192,14 +204,14 @@ export default function Xiaohongshu() {
     null,
   );
   const [subscriptionGroup, setSubscriptionGroup] = useState('');
-  const [taskId, setTaskId] = useState('');
-  const [task, setTask] = useState<SubscriptionTask | null>(null);
+  const [creatorTasks, setCreatorTasks] = useState<
+    Record<string, CreatorTaskEntry>
+  >({});
+  const creatorTasksRef = useRef<Record<string, CreatorTaskEntry>>({});
+  creatorTasksRef.current = creatorTasks;
+  const watchersRef = useRef(new Map<string, AbortController>());
+  const pendingCreatorId = useRef('');
   const [progressOpen, setProgressOpen] = useState(true);
-  const [cancelling, setCancelling] = useState(false);
-  const taskRunning = useRef(false);
-  const lastTaskId = useRef('');
-  const queuedCreators = useRef<string[]>([]);
-  const cancelPending = useRef(false);
   const subscriptionApi = useMemo(
     () => utils.client.xiaohongshu,
     [utils.client],
@@ -210,6 +222,7 @@ export default function Xiaohongshu() {
       mutate: (input: {
         id: string;
         scope?: 'recent' | 'all' | 'selected';
+        mode?: 'metadata' | 'archive';
         noteIds?: string[];
       }) => Promise<TaskReceipt>;
     };
@@ -237,21 +250,32 @@ export default function Xiaohongshu() {
     },
     [subscriptionApi],
   );
+  const creatorsListRef = useRef<Array<{ id: string; displayName: string }>>(
+    [],
+  );
+  creatorsListRef.current =
+    allCreators.data?.items || creators.data?.items || [];
   const taskApiRef = useRef({
     subscriptionApi,
     utils,
     fullCollectionApi,
-    taskCreatorId,
   });
   taskApiRef.current = {
     subscriptionApi,
     utils,
     fullCollectionApi,
-    taskCreatorId,
   };
   const [profileUrl, setProfileUrl] = useState('');
   const [message, setMessage] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [addingBusy, setAddingBusy] = useState(false);
+  const addingActive = useRef(false);
+  const [folderBusy, setFolderBusy] = useState(false);
+  const [creatorMutating, setCreatorMutating] = useState(false);
+  const creatorMutatingRef = useRef(false);
+  const [exportBusy, setExportBusy] = useState(false);
+  const exportBusyRef = useRef(false);
+  const [batchStarting, setBatchStarting] = useState(false);
+  const batchStartingRef = useRef(false);
   const [stopping, setStopping] = useState(false);
   const [batch, setBatch] = useState<PersistentCreatorBatch | null>(null);
   const [batchChecked, setBatchChecked] = useState(false);
@@ -264,11 +288,9 @@ export default function Xiaohongshu() {
   const [selectedCreators, setSelectedCreators] = useState<string[]>([]);
   const [metricOrder, setMetricOrder] = useState<MetricOrder>(null);
   const sortMetric = (metric: MetricKey) => {
-    if (!active.current) {
-      setMetricOrder((value) => nextMetricOrder(value, metric));
-      setTimeOrder(null);
-      setLoadedCount(20);
-    }
+    setMetricOrder((value) => nextMetricOrder(value, metric));
+    setTimeOrder(null);
+    setLoadedCount(20);
   };
   const [timeOrder, setTimeOrder] = useState<'asc' | 'desc' | null>(null);
   const direction = timeOrder ?? 'desc';
@@ -319,11 +341,12 @@ export default function Xiaohongshu() {
       askEveryTime: result.askEveryTime,
     });
     setDirectory(result.directory);
-    return { pickToken: result.pickToken };
+    return { pickToken: result.pickToken, directory: result.directory };
   };
   const chooseConfirmedDirectory = async (): Promise<{
     cancelled?: boolean;
     pickToken?: string;
+    directory?: string;
   }> => {
     const settings = await localApi<SaveSettings>('/settings');
     if (directoryConfirm.current) throw new Error('已有保存目录确认正在进行。');
@@ -344,31 +367,42 @@ export default function Xiaohongshu() {
   const cacheExportSummary = useRef('');
   const [cacheExporting, setCacheExporting] = useState(false);
   useEffect(() => () => cacheExportController.current?.abort(), []);
-  const active = useRef(false);
+  useEffect(() => {
+    const watchers = watchersRef.current;
+    return () => {
+      for (const controller of watchers.values()) controller.abort();
+      watchers.clear();
+    };
+  }, []);
 
   const activityGeneration = useRef(0);
   const recoveryAttempted = useRef(false);
   const recoveryRequest = useRef(0);
-  const readRecentRef = useRef<() => Promise<void>>(async () => {});
-  const adoptRecoveredTask = useCallback(
-    (record: RecoveredTask, expand = true) => {
-      if (active.current) return;
+  const adoptRecoveredTasks = useCallback(
+    (records: readonly RecoveredTask[], expand = false) => {
+      if (!records.length) return;
       activityGeneration.current++;
       recoveryAttempted.current = true;
-      queuedCreators.current = [];
-      queuedDownloads.current = [];
-      lastTaskId.current = record.taskId;
-      setTaskCreatorId(record.creatorId);
-      setTask(record);
       setZipProgress(null);
       setProgressOpen(expand);
-      cancelPending.current = false;
-      setCancelling(false);
-      const watching = !taskFinished(record) || taskSettling(record);
-      taskRunning.current = watching;
-      active.current = watching;
-      setBusy(watching);
-      setTaskId(watching ? record.taskId : '');
+      setCreatorTasks((previous) => {
+        const next = { ...previous };
+        for (const record of records) {
+          if (
+            next[record.creatorId] &&
+            (!taskFinished(next[record.creatorId].task) ||
+              taskSettling(next[record.creatorId].task))
+          )
+            continue;
+          next[record.creatorId] = {
+            taskId: record.taskId,
+            creatorId: record.creatorId,
+            task: record,
+            cancelling: false,
+          };
+        }
+        return next;
+      });
     },
     [],
   );
@@ -380,25 +414,30 @@ export default function Xiaohongshu() {
         .subscriptionApi as typeof subscriptionApi & RecentTasksClient;
       const result = await client.recentTasks.query({ limit: 10 });
       if (request !== recoveryRequest.current) return;
-      const chosen = preferredRecoveredTask(result.items);
       if (
-        chosen &&
-        (!taskFinished(chosen) || taskSettling(chosen)) &&
-        canAdoptRecoveredTask({
+        !canAdoptRecoveredTask({
           requestedGeneration: generation,
           currentGeneration: activityGeneration.current,
-          busy: active.current,
+          busy: false,
           alreadyRecovered: recoveryAttempted.current,
         })
-      ) {
+      )
+        return;
+      const activeList = activeRecoveredTasks(result.items);
+      if (activeList.length) {
         recoveryAttempted.current = true;
-        adoptRecoveredTask(chosen, false);
+        adoptRecoveredTasks(activeList, true);
+        return;
+      }
+      const chosen = preferredRecoveredTask(result.items);
+      if (chosen && mayResumeTask(chosen)) {
+        recoveryAttempted.current = true;
+        adoptRecoveredTasks([chosen], false);
       }
     } catch {
       // Ignore background recovery check failure on mount.
     }
-  }, [adoptRecoveredTask]);
-  readRecentRef.current = readRecentTasks;
+  }, [adoptRecoveredTasks]);
   const invalidateRecoveryRequest = useCallback(() => {
     recoveryRequest.current++;
   }, []);
@@ -406,35 +445,47 @@ export default function Xiaohongshu() {
     void readRecentTasks();
     return invalidateRecoveryRequest;
   }, [readRecentTasks, invalidateRecoveryRequest]);
-  const startTask = useCallback(
+  const trackTask = useCallback(
     (
       receipt: TaskReceipt,
       kind: 'list' | 'download',
       total = 0,
       collecting = false,
+      collectionMode?: 'metadata' | 'basic' | 'full',
+      targetDirectory?: string,
     ) => {
       if (!receipt.taskId)
         throw new Error('未收到任务编号，请重新读取页面确认操作结果。');
+      const ownerId = receipt.creatorId || '';
       activityGeneration.current++;
       recoveryAttempted.current = true;
       setZipProgress(null);
-      taskRunning.current = true;
-      setTask({
-        kind,
-        state: 'queued',
-        total,
-        completed: 0,
-        skipped: 0,
-        failed: 0,
-        remaining: total,
-        ...(collecting
-          ? { collectDetails: true, collectionStage: 'listing' as const }
-          : {}),
-      });
+      setCreatorTasks((previous) => ({
+        ...previous,
+        [ownerId]: {
+          taskId: receipt.taskId,
+          creatorId: ownerId,
+          task: {
+            kind,
+            state: 'queued',
+            total,
+            completed: 0,
+            skipped: 0,
+            failed: 0,
+            remaining: total,
+            ...(collecting
+              ? {
+                  collectDetails: true,
+                  collectionStage: 'listing' as const,
+                  ...(collectionMode ? { collectionMode } : {}),
+                }
+              : {}),
+          },
+          ...(targetDirectory ? { targetDirectory } : {}),
+          cancelling: false,
+        },
+      }));
       setProgressOpen(true);
-      setTaskCreatorId(receipt.creatorId || '');
-      lastTaskId.current = receipt.taskId;
-      setTaskId(receipt.taskId);
     },
     [],
   );
@@ -577,100 +628,193 @@ export default function Xiaohongshu() {
     utils.xiaohongshu.activeRefreshBatch,
     utils.xiaohongshu.refreshBatchStatus,
   ]);
+  const activeTaskEntries = useMemo(
+    () =>
+      Object.values(creatorTasks).filter(
+        (entry) => !taskFinished(entry.task) || taskSettling(entry.task),
+      ),
+    [creatorTasks],
+  );
+  const activeTaskIdsKey = activeTaskEntries
+    .map((entry) => `${entry.creatorId}:${entry.taskId}`)
+    .sort()
+    .join('|');
+  const currentCreatorTask = creatorId ? creatorTasks[creatorId] : undefined;
+  const currentCreatorBusy =
+    !!currentCreatorTask &&
+    (!taskFinished(currentCreatorTask.task) ||
+      taskSettling(currentCreatorTask.task));
+  const displayedTaskEntry = useMemo(() => {
+    if (
+      currentCreatorTask &&
+      (!taskFinished(currentCreatorTask.task) ||
+        taskSettling(currentCreatorTask.task) ||
+        mayResumeTask(currentCreatorTask.task))
+    )
+      return currentCreatorTask;
+    if (activeTaskEntries.length) return activeTaskEntries[0];
+    return Object.values(creatorTasks).find((entry) =>
+      mayResumeTask(entry.task),
+    );
+  }, [currentCreatorTask, activeTaskEntries, creatorTasks]);
+  const activeBatchRunning =
+    !!batch && !['complete', 'stopped', 'cancelled'].includes(batch.state);
+  const creatorNameOf = (id: string) =>
+    creatorsListRef.current.find((item) => item.id === id)?.displayName ||
+    '博主';
   useEffect(() => {
-    if (!taskId) return;
-    const { subscriptionApi, utils, fullCollectionApi, taskCreatorId } =
-      taskApiRef.current;
-    const controller = new AbortController();
-    void watchSubscriptionTask({
-      taskId,
-      query: (input) => subscriptionApi.task.query(input),
-      signal: controller.signal,
-      onTask: (next) => {
-        setTask(next);
-        if (taskFinished(next) && !taskSettling(next)) {
-          const nextDownload =
-            canContinueCreatorQueue(next) && next.state === 'completed'
-              ? queuedDownloads.current.shift()
-              : undefined;
-          if (nextDownload) {
-            void nextDownloadRef.current(nextDownload).catch((cause) => {
-              queuedDownloads.current = [];
-              taskRunning.current = false;
-              active.current = false;
-              setTaskId('');
-              setBusy(false);
-              toast.error(failureMessage(cause, '保存未完成，请重试。'));
-              cacheExportSummary.current = '';
-            });
-            void utils.xiaohongshu.notes.invalidate();
-            return;
+    const watchers = watchersRef.current;
+    const activeMap = new Map<string, CreatorTaskEntry>();
+    for (const entry of Object.values(creatorTasksRef.current)) {
+      if (!taskFinished(entry.task) || taskSettling(entry.task)) {
+        activeMap.set(entry.taskId, entry);
+      }
+    }
+    for (const [watchedId, controller] of watchers) {
+      if (!activeMap.has(watchedId)) {
+        controller.abort();
+        watchers.delete(watchedId);
+      }
+    }
+    for (const [watchedId, entry] of activeMap) {
+      if (watchers.has(watchedId)) continue;
+      const controller = new AbortController();
+      watchers.set(watchedId, controller);
+      let lastInvalidateAt = 0;
+      let lastCompleted = -1;
+      let lastStage: string | undefined;
+      void watchSubscriptionTask({
+        taskId: watchedId,
+        query: (input) => taskApiRef.current.subscriptionApi.task.query(input),
+        signal: controller.signal,
+        onTask: (next) => {
+          const ownerId = entry.creatorId;
+          setCreatorTasks((previous) => {
+            const existing = previous[ownerId];
+            if (!existing || existing.taskId !== watchedId) return previous;
+            return {
+              ...previous,
+              [ownerId]: {
+                ...existing,
+                task: next,
+                ...(taskFinished(next) && !taskSettling(next)
+                  ? { cancelling: false }
+                  : {}),
+              },
+            };
+          });
+          const now = Date.now();
+          const progressed =
+            next.completed !== lastCompleted ||
+            next.collectionStage !== lastStage;
+          if (
+            !taskFinished(next) &&
+            progressed &&
+            (lastStage !== next.collectionStage ||
+              now - lastInvalidateAt >= 3000)
+          ) {
+            lastInvalidateAt = now;
+            lastCompleted = next.completed;
+            lastStage = next.collectionStage;
+            void taskApiRef.current.utils.xiaohongshu.list.invalidate();
+            void taskApiRef.current.utils.xiaohongshu.notes.invalidate();
           }
-          queuedDownloads.current = [];
-          const videoPartial =
-            next.state === 'partial' &&
-            next.collectionStage === 'details' &&
-            next.code === 'XHS_VIDEO_CACHE_UNAVAILABLE';
-          if (videoPartial && queuedCreators.current.length)
-            batchPartialCreators.current.push(taskCreatorId);
-          const nextCreator = canContinueCreatorQueue(next)
-            ? queuedCreators.current.shift()
-            : undefined;
-          if (nextCreator) {
-            void fullCollectionApi.refreshFull
-              .mutate({ id: nextCreator, scope: 'recent' })
-              .then((receipt) => startTask(receipt, 'list', 0, true))
-              .catch((cause) => {
-                queuedCreators.current = [];
-                taskRunning.current = false;
-                active.current = false;
-                setBusy(false);
-                toast.error(failureMessage(cause, '更新未完成，请重试。'));
-                batchPartialCreators.current = [];
+          if (taskFinished(next) && !taskSettling(next)) {
+            watchers.delete(watchedId);
+            const latestEntry = creatorTasksRef.current[ownerId] ?? entry;
+            const nextDownload =
+              next.kind === 'download' &&
+              canContinueCreatorQueue(next) &&
+              next.state === 'completed'
+                ? queuedDownloads.current.shift()
+                : undefined;
+            if (nextDownload) {
+              void nextDownloadRef.current(nextDownload).catch((cause) => {
+                queuedDownloads.current = [];
+                toast.error(failureMessage(cause, '保存未完成，请重试。'));
+                cacheExportSummary.current = '';
               });
-            void utils.xiaohongshu.list.invalidate();
-            void utils.xiaohongshu.notes.invalidate();
-            return;
+              void taskApiRef.current.utils.xiaohongshu.notes.invalidate();
+              return;
+            }
+            if (next.kind === 'download') queuedDownloads.current = [];
+            const name = creatorNameOf(ownerId);
+            const directoryNote = latestEntry.targetDirectory
+              ? `，保存位置：${latestEntry.targetDirectory}`
+              : '';
+            const baseSummary =
+              next.kind === 'download' && next.state === 'completed'
+                ? `${name}：已下载 ${next.completed} 篇笔记${directoryNote}`
+                : next.kind === 'download' && next.completed > 0
+                  ? `${name}：${taskText(next)}${directoryNote}`
+                  : next.collectionMode === 'metadata' &&
+                      next.state === 'completed' &&
+                      !next.code
+                    ? `${name}：元数据同步完成（共 ${next.total} 篇，未自动下载正文与媒体）`
+                    : `${name}：${taskText(next)}`;
+            const summary = withCachedExportSummary(
+              next.kind === 'download' ? cacheExportSummary.current : '',
+              baseSummary,
+            );
+            if (next.state === 'completed') toast.success(summary);
+            else if (next.state !== 'cancelled') toast.warning(summary);
+            if (next.kind === 'download') cacheExportSummary.current = '';
+            if (!mayResumeTask(next)) {
+              setCreatorTasks((previous) => {
+                const existing = previous[ownerId];
+                if (!existing || existing.taskId !== watchedId) return previous;
+                const rest = { ...previous };
+                delete rest[ownerId];
+                return rest;
+              });
+            }
+            void taskApiRef.current.utils.xiaohongshu.list.invalidate();
+            void taskApiRef.current.utils.xiaohongshu.notes.invalidate();
+            void taskApiRef.current.utils.xiaohongshu.capability.invalidate();
           }
-          setTaskId('');
-          queuedCreators.current = [];
-          taskRunning.current = false;
-          active.current = false;
-          cancelPending.current = false;
-          setCancelling(false);
-          setBusy(false);
-          const partialCount = batchPartialCreators.current.length;
-          const summary = withCachedExportSummary(
-            cacheExportSummary.current,
-            [taskText(next), batchVideoWarning(partialCount)]
-              .filter(Boolean)
-              .join(' '),
-          );
-          if (next.state === 'completed') toast.success(summary);
-          else if (next.state !== 'cancelled') toast.warning(summary);
-          cacheExportSummary.current = '';
-          batchPartialCreators.current = [];
-          void utils.xiaohongshu.list.invalidate();
-          void utils.xiaohongshu.notes.invalidate();
-          void utils.xiaohongshu.capability.invalidate();
-        }
-      },
-      onError: () => toast.warning('进度读取暂时失败，正在重试…'),
-    });
-    return () => controller.abort();
-  }, [taskId, startTask]);
-  const handleResumeTask = () =>
-    run(async () => {
-      if (!task || !mayResumeTask(task) || !lastTaskId.current) return;
+        },
+        onError: () => toast.warning('进度读取暂时失败，正在重试…'),
+      });
+    }
+  }, [activeTaskIdsKey]);
+  const runScoped = async (
+    lockRef: MutableRefObject<boolean>,
+    setLock: (value: boolean) => void,
+    operation: () => Promise<void>,
+  ) => {
+    if (lockRef.current) return;
+    lockRef.current = true;
+    setLock(true);
+    setMessage('');
+    try {
+      await operation();
+    } catch (cause) {
+      const errorText = withCachedExportSummary(
+        cacheExportSummary.current,
+        failureMessage(cause, '操作失败，请稍后重试。'),
+      );
+      setMessage(errorText);
+      toast.error(errorText);
+      cacheExportSummary.current = '';
+    } finally {
+      lockRef.current = false;
+      setLock(false);
+    }
+  };
+  const handleResumeTask = (entry: CreatorTaskEntry) =>
+    runScoped(creatorMutatingRef, setCreatorMutating, async () => {
+      if (!mayResumeTask(entry.task) || !entry.taskId) return;
       let pickToken: string | undefined;
-      if (task.kind === 'download') {
+      let targetDirectory = entry.targetDirectory;
+      if (entry.task.kind === 'download') {
         const chosen = await chooseConfirmedDirectory();
         if (chosen.cancelled) return;
         pickToken = chosen.pickToken;
+        targetDirectory = chosen.directory || targetDirectory;
       }
       const receipt = await subscriptionApi.resumeTask
         .mutate({
-          taskId: lastTaskId.current,
+          taskId: entry.taskId,
           ...(pickToken ? { pickToken } : {}),
         })
         .catch((cause: unknown) => {
@@ -684,73 +828,97 @@ export default function Xiaohongshu() {
               code: 'XHS_TASK_RECEIPT_UNCERTAIN',
               message: '任务状态未确认，请刷新页面。',
             };
-            setTask((previous) =>
-              previous ? { ...previous, ...block } : previous,
-            );
+            setCreatorTasks((previous) => {
+              const existing = previous[entry.creatorId];
+              if (!existing || existing.taskId !== entry.taskId)
+                return previous;
+              return {
+                ...previous,
+                [entry.creatorId]: {
+                  ...existing,
+                  task: { ...existing.task, ...block },
+                },
+              };
+            });
           }
           throw cause;
         });
-      startTask(
+      trackTask(
         receipt,
-        task.kind,
-        task.total,
-        task.collectDetails === true || !!task.collectionStage,
+        entry.task.kind,
+        entry.task.total,
+        entry.task.collectDetails === true || !!entry.task.collectionStage,
+        entry.task.collectionMode,
+        targetDirectory,
       );
     });
-  const handleCancelTask = async () => {
-    if (!taskId || !taskRunning.current || cancelPending.current) return;
-    cancelPending.current = true;
-    queuedCreators.current = [];
-    queuedDownloads.current = [];
-    setCancelling(true);
+  const handleCancelTask = async (entry: CreatorTaskEntry) => {
+    const currentEntry = creatorTasksRef.current[entry.creatorId];
+    if (
+      !currentEntry ||
+      currentEntry.taskId !== entry.taskId ||
+      taskFinished(currentEntry.task) ||
+      currentEntry.cancelling
+    )
+      return;
+    if (currentEntry.task.kind === 'download') queuedDownloads.current = [];
+    setCreatorTasks((previous) => {
+      const existing = previous[entry.creatorId];
+      if (!existing || existing.taskId !== entry.taskId) return previous;
+      return {
+        ...previous,
+        [entry.creatorId]: { ...existing, cancelling: true },
+      };
+    });
     try {
-      await subscriptionApi.cancelTask.mutate({ taskId });
+      await subscriptionApi.cancelTask.mutate({ taskId: entry.taskId });
     } catch (cause) {
-      cancelPending.current = false;
-      setCancelling(false);
-      if (taskRunning.current)
+      setCreatorTasks((previous) => {
+        const existing = previous[entry.creatorId];
+        if (!existing || existing.taskId !== entry.taskId) return previous;
+        return {
+          ...previous,
+          [entry.creatorId]: { ...existing, cancelling: false },
+        };
+      });
+      const latest = creatorTasksRef.current[entry.creatorId];
+      if (latest && !taskFinished(latest.task))
         toast.error(failureMessage(cause, '取消失败，请重试。'));
     }
   };
+  const dismissTaskEntry = (entry: CreatorTaskEntry) => {
+    setCreatorTasks((previous) => {
+      const existing = previous[entry.creatorId];
+      if (!existing || existing.taskId !== entry.taskId) return previous;
+      const rest = { ...previous };
+      delete rest[entry.creatorId];
+      return rest;
+    });
+  };
   useEffect(() => {
     if (
-      !active.current &&
+      pendingCreatorId.current &&
+      creators.data?.items.some(
+        (creator) => creator.id === pendingCreatorId.current,
+      )
+    ) {
+      pendingCreatorId.current = '';
+    }
+    if (
       creatorId &&
+      creatorId !== pendingCreatorId.current &&
+      !creators.isFetching &&
       creators.data &&
       !creators.data.items.some((creator) => creator.id === creatorId)
     ) {
       setCreatorId('');
       setSelectedIds(new Set());
     }
-  }, [creators.data, creatorId]);
-  const run = async (operation: () => Promise<void>) => {
-    if (active.current) return;
-    active.current = true;
-    setBusy(true);
-    setMessage('');
-    try {
-      await operation();
-    } catch (cause) {
-      if (!taskRunning.current) {
-        queuedCreators.current = [];
-        queuedDownloads.current = [];
-      }
-      const errorText = withCachedExportSummary(
-        cacheExportSummary.current,
-        failureMessage(cause, '操作失败，请稍后重试。'),
-      );
-      setMessage(errorText);
-      toast.error(errorText);
-      cacheExportSummary.current = '';
-    } finally {
-      if (!taskRunning.current) {
-        active.current = false;
-        setBusy(false);
-      }
-    }
-  };
+  }, [creators.data, creators.isFetching, creatorId]);
   const selectCreator = (id: string) => {
-    if (active.current) return;
+    if (pendingCreatorId.current && id !== pendingCreatorId.current) {
+      pendingCreatorId.current = '';
+    }
     setCreatorId(id);
     setLoadedCount(20);
     setExportOpen(false);
@@ -759,21 +927,15 @@ export default function Xiaohongshu() {
     setDateSelection({ mode: 'day', start: '', end: '' });
     setSelectedIds(new Set());
     setMessage('');
-    if (!taskRunning.current) {
-      setTaskId('');
-      setTask(null);
-    }
     setMobileSidebarOpen(false);
   };
   const handleSearch = (value: string) => {
-    if (active.current) return;
     setLoadedCount(20);
     setExportOpen(false);
     setSearch(value);
     setSelectedIds(new Set());
   };
   const selectNote = (id: string, selected: boolean) => {
-    if (active.current) return;
     setSelectedIds((previous) => {
       const next = new Set(previous);
       if (selected) next.add(id);
@@ -789,9 +951,10 @@ export default function Xiaohongshu() {
     const receipt = await fullCollectionApi.refreshFull.mutate({
       id,
       scope,
+      mode: 'metadata',
       ...(scope === 'selected' ? { noteIds } : {}),
     });
-    startTask(receipt, 'list', 0, true);
+    trackTask(receipt, 'list', 0, true, 'metadata');
   };
   const handleStopRefresh = async () => {
     const currentBatch = batchRef.current;
@@ -824,6 +987,10 @@ export default function Xiaohongshu() {
       toast.warning('请先选择并启用博主');
       return;
     }
+    if (currentCreatorBusy) {
+      toast.info('该博主已有后台同步任务正在进行');
+      return;
+    }
     if (!capability.data?.canRefresh) {
       toast.warning('请先在账号管理中检查小红书登录状态');
       return;
@@ -841,7 +1008,7 @@ export default function Xiaohongshu() {
       toast.warning('单次最多更新 1000 篇，请缩小范围');
       return;
     }
-    void run(async () => {
+    void runScoped(creatorMutatingRef, setCreatorMutating, async () => {
       await updateCreator(
         current.id,
         scope,
@@ -850,7 +1017,7 @@ export default function Xiaohongshu() {
     });
   };
   const handleResolve = () =>
-    run(async () => {
+    runScoped(addingActive, setAddingBusy, async () => {
       setResolution(null);
       const result = await subscriptionApi.resolveSubscription.mutate({
         url: profileUrl.trim(),
@@ -858,7 +1025,7 @@ export default function Xiaohongshu() {
       setResolution(result);
     });
   const handleAdd = () =>
-    run(async () => {
+    runScoped(addingActive, setAddingBusy, async () => {
       if (!resolution) return;
       if (new Date(resolution.expiresAt).getTime() <= Date.now()) {
         setResolution(null);
@@ -875,6 +1042,7 @@ export default function Xiaohongshu() {
       };
       if (result.subscribed !== true)
         throw new Error('订阅未确认，请刷新后重试。');
+      pendingCreatorId.current = result.creatorId;
       setCreatorId(result.creatorId);
       setSelectedIds(new Set());
       setFolderFilter('all');
@@ -882,12 +1050,14 @@ export default function Xiaohongshu() {
       setResolution(null);
       setAdding(false);
       if (result.collection?.taskId) {
-        toast.success('已订阅，正在更新内容');
-        startTask(result.collection, 'list', 0, true);
+        toast.success(
+          '已订阅，后台正在同步博主资料与互动数据（可自由切换其他博主）',
+        );
+        trackTask(result.collection, 'list', 0, true, 'metadata');
       } else {
         toast.success('已订阅');
       }
-      await utils.xiaohongshu.list
+      void utils.xiaohongshu.list
         .invalidate()
         .catch(() => toast.warning('博主列表刷新失败，请稍后刷新页面'));
     });
@@ -925,7 +1095,7 @@ export default function Xiaohongshu() {
     }
   };
   const handleRefreshAll = () =>
-    run(async () => {
+    runScoped(batchStartingRef, setBatchStarting, async () => {
       if (!batchChecked || !capability.data?.canRefresh) return;
       stopRequested.current = false;
       if (
@@ -961,7 +1131,7 @@ export default function Xiaohongshu() {
       await advanceCurrentBatch(created);
     });
   const handleDownload = () =>
-    run(async () => {
+    runScoped(exportBusyRef, setExportBusy, async () => {
       const controller = new AbortController();
       zipController.current = controller;
       const scopeName = current?.displayName || '全部笔记';
@@ -976,7 +1146,6 @@ export default function Xiaohongshu() {
           : {}),
       };
       setExportOpen(false);
-      setTask(null);
       setProgressOpen(true);
       setZipProgress({ completed: 0, total: 0, state: 'running' });
       let completed = 0;
@@ -1072,20 +1241,25 @@ export default function Xiaohongshu() {
       : await chooseConfirmedDirectory();
     if ('cancelled' in chosen && chosen.cancelled) {
       queuedDownloads.current = [];
-      taskRunning.current = false;
-      active.current = false;
-      setTaskId('');
-      setBusy(false);
       setMessage('已取消保存，未开始下载。');
       return;
     }
     const pickToken = chosen.pickToken;
+    const resolvedDirectory =
+      chosen.directory || job.confirmedDirectory || saveSettings.directory;
     const receipt = await subscriptionApi.downloadNotes.mutate({
       creatorId: job.creatorId,
       noteIds: job.noteIds,
       ...(pickToken ? { pickToken } : {}),
     });
-    startTask(receipt, 'download', job.noteIds.length);
+    trackTask(
+      receipt,
+      'download',
+      job.noteIds.length,
+      false,
+      undefined,
+      resolvedDirectory,
+    );
   };
   nextDownloadRef.current = startDownloadJob;
   const handleLocalSave = (
@@ -1094,7 +1268,7 @@ export default function Xiaohongshu() {
     confirmedDirectory?: string,
     confirmedIds?: string[],
   ) =>
-    run(async () => {
+    runScoped(exportBusyRef, setExportBusy, async () => {
       cacheExportSummary.current = '';
       let targets = archivedOnly
         ? selectedArchives
@@ -1122,6 +1296,7 @@ export default function Xiaohongshu() {
       )
         throw Error('导出范围已变化，请重新确认。');
       if (!saveSettings || !targets.length) return;
+      let resolvedDirectory = confirmedDirectory || saveSettings.directory;
       if (archivedOnly || targets.some((note) => note.status === 'complete')) {
         const cachedTargets = archivedOnly
           ? targets
@@ -1140,10 +1315,13 @@ export default function Xiaohongshu() {
           setMessage('已取消保存，未开始导出。');
           return;
         }
+        resolvedDirectory = chosen.directory || resolvedDirectory;
         const controller = new AbortController();
         cacheExportController.current = controller;
         setCacheExporting(true);
-        setMessage(`正在保存 ${items.length} 篇已选归档，仅使用缓存。`);
+        setMessage(
+          `正在保存 ${items.length} 篇已选归档到 ${resolvedDirectory}，仅使用缓存。`,
+        );
         try {
           const receipt = await localApi<{
             results: Array<{
@@ -1197,7 +1375,7 @@ export default function Xiaohongshu() {
               'XHS_CACHED_VIDEO_INVALID',
             ].includes(result.error!),
           ).length;
-          const summary = `${receipt.cancelled ? '已取消：' : ''}新增 ${saved.filter((result) => !result.saved!.alreadySaved && result.saved!.status !== 'repaired').length} · 跳过 ${saved.filter((result) => result.saved!.alreadySaved && result.saved!.status !== 'repaired').length} · 补齐 ${saved.filter((result) => result.saved!.status === 'repaired').length} · 失败 ${failed.length}${missing ? `（${missing} 篇内容不完整）` : ''}`;
+          const summary = `${receipt.cancelled ? '已取消：' : ''}新增 ${saved.filter((result) => !result.saved!.alreadySaved && result.saved!.status !== 'repaired').length} · 跳过 ${saved.filter((result) => result.saved!.alreadySaved && result.saved!.status !== 'repaired').length} · 补齐 ${saved.filter((result) => result.saved!.status === 'repaired').length} · 失败 ${failed.length}${missing ? `（${missing} 篇内容不完整）` : ''}${resolvedDirectory ? ` · 保存位置：${resolvedDirectory}` : ''}`;
           if (failed.length || receipt.cancelled) toast.warning(summary);
           else toast.success(summary);
         } catch {
@@ -1225,13 +1403,13 @@ export default function Xiaohongshu() {
       const jobs = [...byAuthor].map(([creatorId, noteIds]) => ({
         creatorId,
         noteIds,
-        ...(confirmedDirectory ? { confirmedDirectory } : {}),
+        ...(resolvedDirectory ? { confirmedDirectory: resolvedDirectory } : {}),
       }));
       queuedDownloads.current = jobs.slice(1);
       await startDownloadJob(jobs[0]);
     });
   const handleChooseDirectory = () =>
-    run(async () => {
+    runScoped(creatorMutatingRef, setCreatorMutating, async () => {
       const chosen = await localApi<DirectoryChoice>('/directory', {});
       if (chosen.cancelled) return;
       setSaveSettings({
@@ -1239,12 +1417,12 @@ export default function Xiaohongshu() {
         askEveryTime: chosen.askEveryTime,
       });
       setDirectory(chosen.directory);
-      toast.success('已更新保存目录');
+      toast.success(`已更新保存目录：${chosen.directory}`);
     });
   const handleSaveSettings = (
     askEveryTime = saveSettings?.askEveryTime || false,
   ) =>
-    run(async () => {
+    runScoped(creatorMutatingRef, setCreatorMutating, async () => {
       const settings = await localApi<SaveSettings>('/settings', {
         askEveryTime,
       });
@@ -1278,12 +1456,9 @@ export default function Xiaohongshu() {
             aria-label="手机选择小红书博主"
             className="bg-background mt-1 w-full min-w-0 rounded border p-2 text-sm"
             value={creatorId}
-            disabled={busy}
             onChange={(event) => {
-              if (!active.current) {
-                setFolderFilter('all');
-                selectCreator(event.target.value);
-              }
+              setFolderFilter('all');
+              selectCreator(event.target.value);
             }}
           >
             <option value="">全部笔记</option>
@@ -1297,12 +1472,9 @@ export default function Xiaohongshu() {
         <Button
           size="sm"
           variant="flat"
-          isDisabled={busy}
           aria-expanded={mobileSidebarOpen}
           aria-controls="xiaohongshu-management-sidebar"
-          onPress={() => {
-            if (!active.current) setMobileSidebarOpen(!mobileSidebarOpen);
-          }}
+          onPress={() => setMobileSidebarOpen(!mobileSidebarOpen)}
         >
           {mobileSidebarOpen ? '收起管理' : '管理与分组'}
         </Button>
@@ -1329,7 +1501,7 @@ export default function Xiaohongshu() {
             <Button
               size="sm"
               variant="light"
-              isDisabled={busy}
+              isDisabled={folderBusy}
               onPress={() => {
                 setManaging(!managing);
                 setSelectedCreators([]);
@@ -1340,7 +1512,7 @@ export default function Xiaohongshu() {
             <Button
               size="sm"
               variant="light"
-              isDisabled={busy}
+              isDisabled={addingBusy}
               onPress={() => {
                 setResolution(null);
                 setMessage('');
@@ -1367,19 +1539,15 @@ export default function Xiaohongshu() {
           filter={folderFilter}
           selectedIds={selectedCreators}
           dragType="application/x-wewe-xiaohongshu"
-          disabled={busy || !groups.data}
+          disabled={folderBusy || !groups.data}
           onFilter={(filter) => {
-            if (active.current) return;
             setFolderFilter(filter);
             setCreatorId('');
             setLoadedCount(20);
             setSelectedIds(new Set());
             setSelectedCreators([]);
           }}
-          onBusyChange={(value) => {
-            active.current = value;
-            setBusy(value);
-          }}
+          onBusyChange={setFolderBusy}
           onReorder={async (ids, expectedIds) => {
             await utils.xiaohongshu.groups.cancel();
             const saved = await reorderGroups.mutateAsync({ ids, expectedIds });
@@ -1486,7 +1654,7 @@ export default function Xiaohongshu() {
             size="sm"
             className="px-4 py-2"
             aria-label="选择当前文件夹全部博主"
-            isDisabled={busy}
+            isDisabled={folderBusy}
             isSelected={visibleCreators.every((creator) =>
               selectedCreators.includes(creator.id),
             )}
@@ -1500,7 +1668,7 @@ export default function Xiaohongshu() {
           </Checkbox>
         )}
         <XhsNumericFilter
-          disabled={busy}
+          disabled={false}
           creator
           value={creatorMetricFilter}
           onChange={(value) => {
@@ -1513,71 +1681,91 @@ export default function Xiaohongshu() {
           <XhsCreatorMetricRefresh
             key={current.id}
             creatorId={current.id}
-            enabled={!busy && capability.data?.canRefresh === true}
+            enabled={
+              !currentCreatorBusy && capability.data?.canRefresh === true
+            }
           />
         )}
         <ul>
-          {visibleCreators.map((creator) => (
-            <li
-              key={creator.id}
-              className={`mac-sidebar-item !h-auto min-h-[48px] py-1 ${creatorId === creator.id && !managing ? 'active' : ''}`}
-              draggable={!busy}
-              onDragStart={(event) => {
-                if (active.current) {
-                  event.preventDefault();
-                  return;
-                }
-                event.dataTransfer.setData(
-                  'application/x-wewe-xiaohongshu',
-                  creator.id,
-                );
-                event.dataTransfer.effectAllowed = 'move';
-              }}
-            >
-              {managing && (
-                <Checkbox
-                  size="sm"
-                  aria-label={`选择博主 ${creator.displayName}`}
-                  isDisabled={busy}
-                  isSelected={selectedCreators.includes(creator.id)}
-                  onValueChange={(value) =>
-                    setSelectedCreators((previous) =>
-                      value
-                        ? [...previous, creator.id]
-                        : previous.filter((id) => id !== creator.id),
-                    )
+          {visibleCreators.map((creator) => {
+            const creatorTask = creatorTasks[creator.id];
+            const creatorSyncing =
+              !!creatorTask &&
+              (!taskFinished(creatorTask.task) ||
+                taskSettling(creatorTask.task));
+            return (
+              <li
+                key={creator.id}
+                className={`mac-sidebar-item !h-auto min-h-[48px] py-1 ${creatorId === creator.id && !managing ? 'active' : ''}`}
+                draggable={!folderBusy}
+                onDragStart={(event) => {
+                  if (folderBusy) {
+                    event.preventDefault();
+                    return;
                   }
-                />
-              )}
-              <button
-                type="button"
-                disabled={busy}
-                title={creator.displayName}
-                aria-pressed={creatorId === creator.id}
-                className="min-w-0 flex-1 break-words text-left text-sm"
-                onClick={() => selectCreator(creator.id)}
+                  event.dataTransfer.setData(
+                    'application/x-wewe-xiaohongshu',
+                    creator.id,
+                  );
+                  event.dataTransfer.effectAllowed = 'move';
+                }}
               >
-                <XhsCreatorAvatar
-                  url={
-                    (creator as typeof creator & { avatarUrl?: string | null })
-                      .avatarUrl
-                  }
-                  name={creator.displayName}
-                />
-                <span className="xhs-creator-name">{creator.displayName}</span>
-                <span className="block min-w-0 break-words">
-                  <XhsMetricLine
-                    snapshot={creator.metrics}
-                    creator
-                    showUpdatedAt={false}
+                {managing && (
+                  <Checkbox
+                    size="sm"
+                    aria-label={`选择博主 ${creator.displayName}`}
+                    isDisabled={folderBusy}
+                    isSelected={selectedCreators.includes(creator.id)}
+                    onValueChange={(value) =>
+                      setSelectedCreators((previous) =>
+                        value
+                          ? [...previous, creator.id]
+                          : previous.filter((id) => id !== creator.id),
+                      )
+                    }
                   />
+                )}
+                <button
+                  type="button"
+                  title={creator.displayName}
+                  aria-pressed={creatorId === creator.id}
+                  className="min-w-0 flex-1 break-words text-left text-sm"
+                  onClick={() => selectCreator(creator.id)}
+                >
+                  <XhsCreatorAvatar
+                    url={
+                      (
+                        creator as typeof creator & {
+                          avatarUrl?: string | null;
+                        }
+                      ).avatarUrl
+                    }
+                    name={creator.displayName}
+                  />
+                  <span className="xhs-creator-name">
+                    {creator.displayName}
+                  </span>
+                  <span className="block min-w-0 break-words">
+                    <XhsMetricLine
+                      snapshot={creator.metrics}
+                      creator
+                      showUpdatedAt={false}
+                    />
+                  </span>
+                </button>
+                <span className="flex shrink-0 flex-col items-end gap-0.5 text-xs">
+                  {creatorSyncing && (
+                    <span className="text-primary text-[11px] font-medium">
+                      {creatorTask.task.kind === 'download'
+                        ? '下载中'
+                        : '同步中'}
+                    </span>
+                  )}
+                  <span className="opacity-60">{creator._count.notes}</span>
                 </span>
-              </button>
-              <span className="shrink-0 text-xs opacity-60">
-                {creator._count.notes}
-              </span>
-            </li>
-          ))}
+              </li>
+            );
+          })}
         </ul>
         {!creators.isLoading && !creators.error && !visibleCreators.length && (
           <p className="p-4 text-sm text-neutral-500">
@@ -1626,68 +1814,91 @@ export default function Xiaohongshu() {
             </p>
           </SubscriptionProgress>
         )}
-        {task &&
-          (!taskFinished(task) ||
-            taskSettling(task) ||
-            mayResumeTask(task)) && (
-            <SubscriptionProgress
-              ariaLabel="笔记任务进度"
-              compact={taskFinished(task) && !taskSettling(task)}
-              value={task.completed + task.skipped}
-              total={task.total}
-              progressLabel="任务进度"
-              label={`${creators.data?.items.find((item) => item.id === taskCreatorId)?.displayName || '笔记'} · ${taskText(task)}${queuedDownloads.current.length ? ` · 还有 ${queuedDownloads.current.length} 位博主` : ''}`}
-              open={progressOpen}
-              onOpenChange={setProgressOpen}
-              summary={progressOpen ? '收起进度' : '查看进度'}
-              actions={
-                !taskFinished(task) ? (
+        {displayedTaskEntry && (
+          <SubscriptionProgress
+            ariaLabel="笔记任务进度"
+            compact={
+              taskFinished(displayedTaskEntry.task) &&
+              !taskSettling(displayedTaskEntry.task)
+            }
+            value={
+              displayedTaskEntry.task.completed +
+              displayedTaskEntry.task.skipped
+            }
+            total={displayedTaskEntry.task.total}
+            progressLabel="任务进度"
+            label={`${creatorNameOf(displayedTaskEntry.creatorId)} · ${taskText(displayedTaskEntry.task)}${activeTaskEntries.length > 1 ? ` · 另有 ${activeTaskEntries.length - 1} 个后台任务` : ''}${displayedTaskEntry.task.kind === 'download' && queuedDownloads.current.length ? ` · 还有 ${queuedDownloads.current.length} 位博主` : ''}`}
+            open={progressOpen}
+            onOpenChange={setProgressOpen}
+            summary={progressOpen ? '收起进度' : '查看进度'}
+            actions={
+              <>
+                {displayedTaskEntry.creatorId &&
+                  displayedTaskEntry.creatorId !== creatorId && (
+                    <Button
+                      size="sm"
+                      variant="light"
+                      onPress={() =>
+                        selectCreator(displayedTaskEntry.creatorId)
+                      }
+                    >
+                      查看该博主
+                    </Button>
+                  )}
+                {!taskFinished(displayedTaskEntry.task) ? (
                   <Button
                     size="sm"
                     variant="light"
-                    isDisabled={cancelling}
-                    onPress={handleCancelTask}
+                    isDisabled={!!displayedTaskEntry.cancelling}
+                    onPress={() => void handleCancelTask(displayedTaskEntry)}
                   >
-                    {cancelling ? '正在取消…' : '取消'}
+                    {displayedTaskEntry.cancelling ? '正在取消…' : '取消'}
                   </Button>
-                ) : mayResumeTask(task) ? (
+                ) : mayResumeTask(displayedTaskEntry.task) ? (
                   <>
                     <Button
                       size="sm"
                       variant="light"
-                      isDisabled={busy}
-                      onPress={handleResumeTask}
+                      isDisabled={creatorMutating}
+                      onPress={() => void handleResumeTask(displayedTaskEntry)}
                     >
                       继续
                     </Button>
                     <Button
                       size="sm"
                       variant="light"
-                      onPress={() => setTask(null)}
+                      onPress={() => dismissTaskEntry(displayedTaskEntry)}
                     >
                       关闭
                     </Button>
                   </>
-                ) : null
-              }
-              notice={
-                taskSettling(task) ? (
-                  <p role="status" className="text-xs text-neutral-500">
-                    正在结束当前任务…
-                  </p>
-                ) : undefined
-              }
-            >
-              <p role="status" className="py-1 text-xs">
-                {taskText(task)}
-              </p>
-              {taskNextStep(task) && (
-                <p className="py-1 text-xs text-neutral-500">
-                  {taskNextStep(task)}
+                ) : null}
+              </>
+            }
+            notice={
+              taskSettling(displayedTaskEntry.task) ? (
+                <p role="status" className="text-xs text-neutral-500">
+                  正在结束当前任务…
+                </p>
+              ) : undefined
+            }
+          >
+            <p role="status" className="py-1 text-xs">
+              {taskText(displayedTaskEntry.task)}
+            </p>
+            {displayedTaskEntry.task.kind === 'download' &&
+              displayedTaskEntry.targetDirectory && (
+                <p className="break-all py-1 text-xs text-neutral-500">
+                  保存位置：{displayedTaskEntry.targetDirectory}
                 </p>
               )}
-            </SubscriptionProgress>
-          )}
+            {taskNextStep(displayedTaskEntry.task) && (
+              <p className="py-1 text-xs text-neutral-500">
+                {taskNextStep(displayedTaskEntry.task)}
+              </p>
+            )}
+          </SubscriptionProgress>
+        )}
         <SubscriptionToolbar>
           <div className="flex min-w-0 basis-full flex-wrap items-center gap-x-3 gap-y-1 sm:flex-1 sm:basis-0">
             <h1 className="truncate text-[15px] font-semibold">
@@ -1723,14 +1934,13 @@ export default function Xiaohongshu() {
               open={searchOpen}
               label="搜索笔记"
               controls="xhs-search-panel"
-              disabled={busy}
               onToggle={() => setSearchOpen(!searchOpen)}
             />
             <Button
               size="sm"
               color="primary"
               variant="flat"
-              isDisabled={busy}
+              isDisabled={exportBusy}
               onPress={() => {
                 setExportScope(selectedIds.size ? 'selected' : 'filtered');
                 setXhsExportFormat('obsidian');
@@ -1743,13 +1953,15 @@ export default function Xiaohongshu() {
               size="sm"
               className="mac-btn-outline"
               isDisabled={
-                busy ||
-                !batchChecked ||
-                (!!batch &&
-                  !['complete', 'stopped', 'cancelled'].includes(
-                    batch.state,
-                  )) ||
-                !creators.data?.items.some((creator) => creator.enabled)
+                current
+                  ? currentCreatorBusy ||
+                    creatorMutating ||
+                    !batchChecked ||
+                    activeBatchRunning
+                  : batchStarting ||
+                    !batchChecked ||
+                    activeBatchRunning ||
+                    !creators.data?.items.some((creator) => creator.enabled)
               }
               onPress={() => {
                 if (!capability.data?.canRefresh) {
@@ -1761,22 +1973,27 @@ export default function Xiaohongshu() {
                     toast.warning('该博主已停用，请先启用后再更新');
                     return;
                   }
-                  void run(async () => {
-                    stopRequested.current = false;
-                    if (
-                      batchRef.current &&
-                      ['complete', 'stopped', 'cancelled'].includes(
-                        batchRef.current.state,
-                      )
-                    ) {
-                      forgetTerminalBatch(
-                        window.localStorage,
-                        batchRef.current,
-                      );
-                      rememberBatch(null);
-                    }
-                    await updateCreator(current.id, 'recent');
-                  });
+                  if (currentCreatorBusy) return;
+                  void runScoped(
+                    creatorMutatingRef,
+                    setCreatorMutating,
+                    async () => {
+                      stopRequested.current = false;
+                      if (
+                        batchRef.current &&
+                        ['complete', 'stopped', 'cancelled'].includes(
+                          batchRef.current.state,
+                        )
+                      ) {
+                        forgetTerminalBatch(
+                          window.localStorage,
+                          batchRef.current,
+                        );
+                        rememberBatch(null);
+                      }
+                      await updateCreator(current.id, 'recent');
+                    },
+                  );
                 } else handleRefreshAll();
               }}
             >
@@ -1787,26 +2004,27 @@ export default function Xiaohongshu() {
                 <Button
                   size="sm"
                   variant="light"
-                  isDisabled={busy}
+                  isDisabled={currentCreatorBusy || creatorMutating}
                   onPress={() => handleScopedUpdate('all')}
                 >
-                  更新本号全部内容
+                  更新本号全部数据
                 </Button>
               )}
               {current && (
                 <Button
                   size="sm"
                   variant="light"
-                  isDisabled={busy || !selectedIds.size}
+                  isDisabled={
+                    currentCreatorBusy || creatorMutating || !selectedIds.size
+                  }
                   onPress={() => handleScopedUpdate('selected')}
                 >
-                  更新所选内容
+                  更新所选数据
                 </Button>
               )}
               <Button
                 size="sm"
                 variant="light"
-                isDisabled={busy}
                 onPress={() => setBatchOpen(true)}
               >
                 批量订阅
@@ -1815,13 +2033,17 @@ export default function Xiaohongshu() {
                 <Switch
                   size="sm"
                   isSelected={current.enabled}
-                  isDisabled={busy}
+                  isDisabled={creatorMutating || currentCreatorBusy}
                   aria-label={`启用 ${current.displayName}`}
                   onValueChange={(enabled) =>
-                    run(async () => {
-                      await edit.mutateAsync({ id: current.id, enabled });
-                      await utils.xiaohongshu.list.invalidate();
-                    })
+                    runScoped(
+                      creatorMutatingRef,
+                      setCreatorMutating,
+                      async () => {
+                        await edit.mutateAsync({ id: current.id, enabled });
+                        await utils.xiaohongshu.list.invalidate();
+                      },
+                    )
                   }
                 >
                   启用更新
@@ -1832,15 +2054,23 @@ export default function Xiaohongshu() {
                   size="sm"
                   color="danger"
                   variant="light"
-                  isDisabled={busy || current._count.notes > 0}
+                  isDisabled={
+                    creatorMutating ||
+                    currentCreatorBusy ||
+                    current._count.notes > 0
+                  }
                   onPress={() => {
                     if (
                       window.confirm('确定移除此博主？已有归档的博主请停用。')
                     )
-                      void run(async () => {
-                        await remove.mutateAsync({ id: current.id });
-                        await utils.xiaohongshu.list.invalidate();
-                      });
+                      void runScoped(
+                        creatorMutatingRef,
+                        setCreatorMutating,
+                        async () => {
+                          await remove.mutateAsync({ id: current.id });
+                          await utils.xiaohongshu.list.invalidate();
+                        },
+                      );
                   }}
                 >
                   移除博主
@@ -1857,7 +2087,7 @@ export default function Xiaohongshu() {
                   <Button
                     size="sm"
                     variant="flat"
-                    isDisabled={busy}
+                    isDisabled={creatorMutating || exportBusy}
                     onPress={handleChooseDirectory}
                   >
                     选择目录
@@ -1866,14 +2096,18 @@ export default function Xiaohongshu() {
                     <Button
                       size="sm"
                       variant="light"
-                      isDisabled={busy}
+                      isDisabled={creatorMutating || exportBusy}
                       onPress={() =>
-                        run(async () => {
-                          const settings =
-                            await localApi<SaveSettings>('/settings');
-                          setSaveSettings(settings);
-                          setDirectory(settings.directory);
-                        })
+                        runScoped(
+                          creatorMutatingRef,
+                          setCreatorMutating,
+                          async () => {
+                            const settings =
+                              await localApi<SaveSettings>('/settings');
+                            setSaveSettings(settings);
+                            setDirectory(settings.directory);
+                          },
+                        )
                       }
                     >
                       重试读取
@@ -1884,7 +2118,7 @@ export default function Xiaohongshu() {
                   size="sm"
                   aria-label="每次保存询问目录"
                   isSelected={saveSettings?.askEveryTime || false}
-                  isDisabled={busy || !saveSettings}
+                  isDisabled={creatorMutating || exportBusy || !saveSettings}
                   onValueChange={(value) => handleSaveSettings(value)}
                 >
                   <span className="text-xs">每次保存询问目录</span>
@@ -1913,7 +2147,6 @@ export default function Xiaohongshu() {
               ))}
               <button
                 type="button"
-                disabled={busy}
                 onClick={() => {
                   setNoteConditions(emptyCombinedFilter());
                   setCreatorMetricFilter({});
@@ -1927,12 +2160,11 @@ export default function Xiaohongshu() {
               </button>
             </div>
           )}
-          <fieldset disabled={busy} className="disabled:opacity-60">
+          <fieldset className="disabled:opacity-60">
             <ArticleDateFilter
               value={dateSelection}
               error={dateError}
               onChange={(value) => {
-                if (active.current) return;
                 setLoadedCount(20);
                 setExportOpen(false);
                 setDateSelection(value);
@@ -1951,7 +2183,6 @@ export default function Xiaohongshu() {
                 placeholder="搜索标题或已保存正文…"
                 value={search}
                 onValueChange={handleSearch}
-                isDisabled={busy}
               />
             </div>
           )}
@@ -1962,7 +2193,6 @@ export default function Xiaohongshu() {
                 variant="flat"
                 title={`搜索：${search}`}
                 aria-label={`搜索：${search}；清除关键词`}
-                isDisabled={busy}
                 onClose={() => handleSearch('')}
                 classNames={{
                   base: 'max-w-full',
@@ -1975,7 +2205,7 @@ export default function Xiaohongshu() {
             </div>
           )}
           <XhsCombinedFilter
-            disabled={busy}
+            disabled={false}
             value={noteConditions}
             onChange={(value) => {
               setNoteConditions(value);
@@ -1988,11 +2218,10 @@ export default function Xiaohongshu() {
             <Button
               size="sm"
               variant="light"
-              isDisabled={busy || !visibleNotes.length}
-              onPress={() => {
-                if (!active.current)
-                  setSelectedIds(new Set(visibleNotes.map((note) => note.id)));
-              }}
+              isDisabled={!visibleNotes.length}
+              onPress={() =>
+                setSelectedIds(new Set(visibleNotes.map((note) => note.id)))
+              }
             >
               全选当前筛选
             </Button>
@@ -2000,10 +2229,7 @@ export default function Xiaohongshu() {
               <Button
                 size="sm"
                 variant="light"
-                isDisabled={busy}
-                onPress={() => {
-                  if (!active.current) setSelectedIds(new Set());
-                }}
+                onPress={() => setSelectedIds(new Set())}
               >
                 清空选择（{selectedIds.size}）
               </Button>
@@ -2037,23 +2263,22 @@ export default function Xiaohongshu() {
                 aria-label="全选已加载"
                 isSelected={allSelected}
                 isIndeterminate={!allSelected && selectedIds.size > 0}
-                isDisabled={busy || !selectableNotes.length}
-                onValueChange={(value) => {
-                  if (!active.current)
-                    setSelectedIds(
-                      value
-                        ? toggleLoadedSelection(
-                            selectedIds,
-                            selectableNotes.map((note) => note.id),
-                            true,
-                          )
-                        : toggleLoadedSelection(
-                            selectedIds,
-                            selectableNotes.map((note) => note.id),
-                            false,
-                          ),
-                    );
-                }}
+                isDisabled={!selectableNotes.length}
+                onValueChange={(value) =>
+                  setSelectedIds(
+                    value
+                      ? toggleLoadedSelection(
+                          selectedIds,
+                          selectableNotes.map((note) => note.id),
+                          true,
+                        )
+                      : toggleLoadedSelection(
+                          selectedIds,
+                          selectableNotes.map((note) => note.id),
+                          false,
+                        ),
+                  )
+                }
               />
               <span>笔记标题 · {visibleNotes.length} 篇</span>
               <span
@@ -2068,14 +2293,11 @@ export default function Xiaohongshu() {
               >
                 <button
                   type="button"
-                  disabled={busy}
                   aria-label={`发布时间排序：${metricOrder || !timeOrder ? '从早到晚' : timeOrder === 'asc' ? '从晚到早' : '恢复默认'}`}
                   onClick={() => {
-                    if (!active.current) {
-                      setMetricOrder(null);
-                      setTimeOrder(nextTimeOrder(timeOrder, !!metricOrder));
-                      setLoadedCount(20);
-                    }
+                    setMetricOrder(null);
+                    setTimeOrder(nextTimeOrder(timeOrder, !!metricOrder));
+                    setLoadedCount(20);
                   }}
                 >
                   发布时间
@@ -2101,7 +2323,6 @@ export default function Xiaohongshu() {
                   >
                     <button
                       type="button"
-                      disabled={busy}
                       onClick={() => sortMetric(metric)}
                       aria-label={
                         {
@@ -2147,7 +2368,6 @@ export default function Xiaohongshu() {
                   <Checkbox
                     size="sm"
                     aria-label={`选择笔记 ${note.title}`}
-                    isDisabled={busy}
                     isSelected={selectedIds.has(note.id)}
                     onValueChange={(value) => selectNote(note.id, value)}
                   />
@@ -2207,7 +2427,7 @@ export default function Xiaohongshu() {
                     ? '已归档'
                     : ({
                         pending: '未下载',
-                        complete: '待下载',
+                        complete: '未下载',
                         missing: '待补全',
                         skipped: '已跳过',
                         needs_review: '待更新',
@@ -2230,10 +2450,8 @@ export default function Xiaohongshu() {
             {loadedNotes.length < visibleNotes.length && (
               <ContentLoadMore
                 loading={false}
-                disabled={busy}
-                onLoad={() => {
-                  if (!active.current) setLoadedCount((count) => count + 20);
-                }}
+                disabled={false}
+                onLoad={() => setLoadedCount((count) => count + 20)}
               />
             )}
             {notes.isLoading && current && (
@@ -2247,7 +2465,9 @@ export default function Xiaohongshu() {
                   ? '当前范围暂无笔记。'
                   : search
                     ? '没有匹配的笔记。'
-                    : '暂无笔记，请更新笔记列表后选择图文保存。'}
+                    : currentCreatorBusy
+                      ? '正在后台同步该博主的笔记列表与互动数据，可先切换查看其他博主…'
+                      : '暂无笔记，请更新博主数据后勾选需要下载的笔记导出。'}
               </p>
             )}
           </div>
@@ -2310,7 +2530,7 @@ export default function Xiaohongshu() {
       <SubscriptionDialog
         isOpen={exportOpen}
         onClose={() => {
-          if (!active.current) setExportOpen(false);
+          if (!exportBusyRef.current) setExportOpen(false);
         }}
       >
         <ModalContent>
@@ -2345,7 +2565,7 @@ export default function Xiaohongshu() {
                 },
               ]}
               onChange={setExportScope}
-              disabled={busy}
+              disabled={exportBusy}
             />
             <label className="flex flex-col gap-2 text-sm">
               导出方式
@@ -2370,12 +2590,15 @@ export default function Xiaohongshu() {
                   <Button
                     size="sm"
                     variant="flat"
-                    isDisabled={busy}
+                    isDisabled={exportBusy || creatorMutating}
                     onPress={handleChooseDirectory}
                   >
                     更改目录
                   </Button>
                 </div>
+                <p className="text-xs text-neutral-500">
+                  点击「开始导出」确认后，才会下载所选笔记正文与媒体并保存到上述目录。
+                </p>
               </div>
             ) : (
               <p className="text-xs text-neutral-500">
@@ -2396,7 +2619,7 @@ export default function Xiaohongshu() {
             <Button
               color="primary"
               isDisabled={
-                busy ||
+                exportBusy ||
                 !effectiveExportCount ||
                 (xhsExportFormat === 'obsidian' && !saveSettings) ||
                 (exportScope === 'filtered' && !!dateError)
@@ -2422,18 +2645,18 @@ export default function Xiaohongshu() {
       <SubscriptionDialog
         isOpen={adding}
         onClose={() => {
-          if (!active.current) {
+          if (!addingActive.current) {
             setAdding(false);
             setResolution(null);
           }
         }}
-        isKeyboardDismissDisabled={busy}
+        isKeyboardDismissDisabled={addingBusy}
       >
         <ModalContent>
           <ModalHeader>订阅小红书博主</ModalHeader>
           <ModalBody>
             <p className="text-sm text-neutral-500">
-              粘贴笔记链接或博主主页链接，确认作者后订阅。
+              粘贴笔记链接或博主主页链接，确认作者后订阅。订阅后仅在后台同步博主资料与互动数据，不会自动下载正文和媒体。
             </p>
             <Input
               label="笔记或博主主页链接"
@@ -2442,7 +2665,7 @@ export default function Xiaohongshu() {
                 setProfileUrl(value);
                 setResolution(null);
               }}
-              isDisabled={busy}
+              isDisabled={addingBusy}
               maxLength={2000}
             />
             {resolution && (
@@ -2466,7 +2689,7 @@ export default function Xiaohongshu() {
                     className="mt-1 w-full rounded border bg-transparent p-2"
                     aria-label="订阅文件夹"
                     value={subscriptionGroup}
-                    disabled={busy || !!resolution.existingCreatorId}
+                    disabled={addingBusy || !!resolution.existingCreatorId}
                     onChange={(event) =>
                       setSubscriptionGroup(event.target.value)
                     }
@@ -2486,7 +2709,7 @@ export default function Xiaohongshu() {
           <ModalFooter>
             <Button
               variant="flat"
-              isDisabled={busy}
+              isDisabled={addingBusy}
               onPress={() => {
                 setAdding(false);
                 setResolution(null);
@@ -2495,13 +2718,17 @@ export default function Xiaohongshu() {
               取消
             </Button>
             {resolution ? (
-              <Button color="primary" isDisabled={busy} onPress={handleAdd}>
+              <Button
+                color="primary"
+                isDisabled={addingBusy}
+                onPress={handleAdd}
+              >
                 {resolution.existingCreatorId ? '查看已订阅博主' : '确认订阅'}
               </Button>
             ) : (
               <Button
                 color="primary"
-                isDisabled={busy || !profileUrl.trim()}
+                isDisabled={addingBusy || !profileUrl.trim()}
                 onPress={handleResolve}
               >
                 识别作者

@@ -2313,6 +2313,7 @@ export class TrpcRouter {
           .object({
             id: z.string().min(1).max(128),
             scope: z.enum(['recent', 'all', 'selected']).optional(),
+            mode: z.enum(['metadata', 'archive']).optional(),
             noteIds: z
               .array(z.string().min(1).max(300))
               .min(1)
@@ -2323,11 +2324,14 @@ export class TrpcRouter {
       )
       .mutation(({ input, ctx }) => {
         this.requireLocalXhsAccess(ctx);
+        const metadataOnly = input.mode !== 'archive';
         return this.xhsSubscriptions!.refreshFull({
-          ...input,
+          id: input.id,
           scope: input.scope ?? 'all',
+          ...(input.noteIds ? { noteIds: input.noteIds } : {}),
           basicOnly: true,
-          reuseCompleteCache: false,
+          metadataOnly,
+          reuseCompleteCache: metadataOnly,
         });
       }),
     refresh: this.trpcService.protectedProcedure

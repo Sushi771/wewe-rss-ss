@@ -534,6 +534,10 @@ export function bindXhsSourceTotalBudget(
       await settleTaskDetailPreDispatch(tx, scope);
     }),
   );
+  runtime.bindSourceCooldown?.(async () => {
+    const row = await new XhsSqliteBudgetStore(db).read(SOURCE_TOTAL);
+    return row ? Math.max(0, row.nextAt - Date.now()) : 0;
+  });
   runtime.bindSourceAdmission(
     async (alreadyBudgeted, group, ready, scoped) => {
       const store = new XhsSqliteBudgetStore(db);

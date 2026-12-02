@@ -26,6 +26,7 @@ import {
 import { inspectLimitedRecovery } from './xhs-limited-recovery-inspect';
 import {
   mapXhsComments,
+  xhsExactCount,
   xhsNoteMetrics,
   xhsProfileMetrics,
 } from './xhs-engagement-contract';
@@ -337,6 +338,14 @@ export class RedbookSubscriptionAdapter implements XhsSubscriptionSource {
           : typeof card.title === 'string'
             ? card.title
             : '';
+      const likedCount =
+        card.interact_info &&
+        typeof card.interact_info === 'object' &&
+        !Array.isArray(card.interact_info)
+          ? xhsExactCount(
+              (card.interact_info as Record<string, unknown>).liked_count,
+            )
+          : null;
       return {
         authorId,
         noteId: n.noteId,
@@ -344,6 +353,7 @@ export class RedbookSubscriptionAdapter implements XhsSubscriptionSource {
         publishedAt: 0,
         kind:
           card.type === 'video' ? ('video' as const) : ('image-text' as const),
+        ...(likedCount !== null ? { likedCount } : {}),
       };
     });
     return { authorId, notes, nextCursor: page.nextCursor };

@@ -31,6 +31,13 @@ export type RecentTasksClient = {
   };
 };
 
+export function activeRecoveredTasks(tasks: readonly RecoveredTask[]) {
+  return tasks.filter(
+    (task) =>
+      !task.supersededByTaskId && (!taskFinished(task) || taskSettling(task)),
+  );
+}
+
 export function preferredRecoveredTask(tasks: readonly RecoveredTask[]) {
   const eligible = tasks.filter((task) => !task.supersededByTaskId);
   const active = eligible.filter(
@@ -71,7 +78,10 @@ export function taskNextStep(task: SubscriptionTask) {
   if (task.code === 'XHS_TASK_RECEIPT_UNCERTAIN')
     return '任务状态未确认，请刷新页面查看。';
   if (taskSettling(task)) return '正在收尾，请稍候…';
-  if (!taskFinished(task)) return '';
+  if (!taskFinished(task))
+    return task.collectionMode === 'metadata'
+      ? '仅同步博主资料、发布时间与赞藏评数据，不下载正文和媒体；可随时切换其他博主，完成后勾选需要下载的笔记。'
+      : '';
   if (task.state === 'completed') return '';
   if (
     task.code?.startsWith('XHS_SOURCE_') ||
@@ -123,6 +133,22 @@ export function selectedImageNotes<T extends { id: string; kind: string }>(
 
 export function taskText(task: SubscriptionTask): string {
   if (task.state === 'completed' && task.code) return '任务已完成（部分受限）';
+  if (task.collectionMode === 'metadata') {
+    const states = {
+      queued: '等待中',
+      running: '同步中',
+      completed: '已完成',
+      partial: '部分完成',
+      blocked: '已暂停',
+      cancelled: '已取消',
+      failed: '未完成',
+    };
+    if (task.collectionStage === 'listing') {
+      if (task.state === 'completed') return '列表已同步';
+      return `同步列表 · ${states[task.state]}（已发现 ${task.total} 篇${task.failed ? `，失败 ${task.failed}` : ''}）`;
+    }
+    return `同步互动数据 · ${states[task.state]}（${task.completed}/${task.total}${task.failed ? `，失败 ${task.failed}` : ''}）`;
+  }
   if (task.collectDetails || task.collectionStage) {
     if (task.collectionStage === 'listing' && task.state === 'completed')
       return '目录已更新';
@@ -147,7 +173,7 @@ export function taskText(task: SubscriptionTask): string {
     cancelled: '已取消',
     failed: '未完成',
   };
-  return `${task.kind === 'list' ? '更新列表' : '保存笔记'} · ${states[task.state]}（${task.completed}/${task.total}${task.failed ? `，失败 ${task.failed}` : ''}）`;
+  return `${task.kind === 'list' ? '同步列表' : '下载所选笔记'} · ${states[task.state]}（${task.completed}/${task.total}${task.failed ? `，失败 ${task.failed}` : ''}）`;
 }
 
 /** Poll receipts only: a lost status response must never start another download. */

@@ -570,7 +570,11 @@ export class XiaohongshuService {
       )
         matched.push(note);
     }
-    const metrics = await readXhsMetrics(this.prisma, 'note');
+    const metrics = await readXhsMetrics(
+      this.prisma,
+      'note',
+      matched.map((n) => n.id),
+    );
     return xhsMetricSelection(
       matched.map((n) => ({ ...n, metrics: metrics.get(n.id) ?? null })),
       filter,
@@ -704,18 +708,16 @@ export class XiaohongshuService {
       select: { id: true },
     });
     if (!note) return fail('XHS_NOTE_NOT_FOUND', 'NOT_FOUND');
-    return this.prisma.$transaction(async (tx) => {
-      const [metrics, creators, comments] = await Promise.all([
-        readXhsMetrics(tx, 'note'),
-        readXhsMetrics(tx, 'creator'),
-        readXhsComments(tx, input.noteId, input.offset, input.limit),
-      ]);
-      return {
-        metrics: metrics.get(input.noteId) ?? null,
-        creatorMetrics: creators.get(input.creatorId) ?? null,
-        ...comments,
-      };
-    });
+    const [metrics, creators, comments] = await Promise.all([
+      readXhsMetrics(this.prisma, 'note', [input.noteId]),
+      readXhsMetrics(this.prisma, 'creator', [input.creatorId]),
+      readXhsComments(this.prisma, input.noteId, input.offset, input.limit),
+    ]);
+    return {
+      metrics: metrics.get(input.noteId) ?? null,
+      creatorMetrics: creators.get(input.creatorId) ?? null,
+      ...comments,
+    };
   }
   private async exportEngagement(
     creatorId: string,

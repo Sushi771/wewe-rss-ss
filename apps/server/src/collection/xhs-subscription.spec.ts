@@ -14,6 +14,7 @@ import { XiaohongshuService } from './xiaohongshu.service';
 import { XhsNormalizedCandidate } from './xiaohongshu-contract';
 import { LocalArticleStore } from '../article-local-save';
 import { RedbookSubscriptionAdapter } from './xhs-redbook-subscription';
+import { XHS_ENGAGEMENT_CONTRACT } from './xhs-engagement-contract';
 import { xhsNoteFilterSchema } from '@wewe-rss/shared';
 import { allowedRedbookMediaUrl, mapRedbookPage } from './redbook-response';
 import { TrpcService } from '../trpc/trpc.service';
@@ -272,10 +273,9 @@ describe('isolated subscription workflow with synthetic SQLite and actual local 
       feed: { updateDelayTime: 0 },
     });
     const router = new TrpcRouter(
-      new TrpcService(db as any, config, {} as any, {} as any),
+      new TrpcService(db as any, config, {} as any),
       db as any,
       config,
-      {} as any,
       {} as any,
       cache,
       service,
@@ -683,10 +683,9 @@ describe('isolated subscription workflow with synthetic SQLite and actual local 
       feed: { updateDelayTime: 0 },
     });
     const router = new TrpcRouter(
-      new TrpcService(db as any, config, {} as any, {} as any),
+      new TrpcService(db as any, config, {} as any),
       db as any,
       config,
-      {} as any,
       {} as any,
       cache,
       service,
@@ -1897,6 +1896,236 @@ describe('isolated subscription workflow with synthetic SQLite and actual local 
     ).toMatchObject({ state: 'blocked', total: 0, completed: 0 });
     expect(await db.xhsNote.findMany()).toEqual(old);
   });
+  it('subscribing via note link runs pure metadata sync: backfills profile, collects metrics without saving contentHtml or local files', async () => {
+    const newAuthor = {
+      id: 'meta-author',
+      name: '元数据博主',
+      profileUrl: 'https://www.xiaohongshu.com/user/profile/meta-author',
+    };
+    const save = jest.fn(async () => ({ alreadySaved: false }));
+    service.bindLocalSaver(async () => root, save);
+    const avatarUrl = 'https://sns-avatar-qc.xhscdn.com/avatar/meta-author.jpg';
+    const now = Date.now();
+    (source.resolve as jest.Mock).mockImplementation(async (url: string) => {
+      if (url.includes('/explore/')) {
+        return { inputKind: 'note' as const, author: newAuthor };
+      }
+      return {
+        inputKind: 'profile' as const,
+        author: {
+          ...newAuthor,
+          name: '元数据博主（已补全）',
+          avatarUrl,
+          metrics: {
+            contract: XHS_ENGAGEMENT_CONTRACT,
+            source: 'profile-api' as const,
+            evidence: 'source-only' as const,
+            collectedAt: now,
+            values: { fans: 12345, follows: 88 },
+          },
+        },
+      };
+    });
+    (source.list as jest.Mock).mockResolvedValue({
+      authorId: newAuthor.id,
+      nextCursor: null,
+      notes: [
+        {
+          noteId: 'meta-1',
+          authorId: newAuthor.id,
+          title: '图文元数据测试',
+          publishedAt: 0,
+          kind: 'image-text' as const,
+          likedCount: 42,
+        },
+        {
+          noteId: 'meta-2',
+          authorId: newAuthor.id,
+          title: '视频元数据测试',
+          publishedAt: 0,
+          kind: 'video' as const,
+          likedCount: 7,
+        },
+      ],
+    });
+    source.basicDetail = jest.fn(async (_authorId, noteId) => ({
+      authorId: newAuthor.id,
+      noteId,
+      kind: noteId === 'meta-2' ? ('video' as const) : ('image-text' as const),
+      title: noteId === 'meta-2' ? '视频元数据测试' : '图文元数据测试',
+      text: '正文不应在纯元数据模式下入库',
+      publishedAt: noteId === 'meta-2' ? 1760000200 : 1760000100,
+      metrics: {
+        contract: XHS_ENGAGEMENT_CONTRACT,
+        source: 'detail-api' as const,
+        evidence: 'source-only' as const,
+        collectedAt: Date.now(),
+        values: {
+          likes: noteId === 'meta-2' ? 7 : 42,
+          collects: noteId === 'meta-2' ? 3 : 19,
+          shares: noteId === 'meta-2' ? 1 : 5,
+          comments: noteId === 'meta-2' ? 2 : 11,
+        },
+      },
+    }));
+    source.basicDetailWithMedia = jest.fn();
+
+    const resolved = await service.resolveSubscription({
+      url: 'https://www.xiaohongshu.com/explore/meta-1?xsec_token=synthetic',
+    });
+    const sub = await service.subscribe({
+      resolutionId: resolved.resolutionId,
+    });
+    expect(sub.subscribed).toBe(true);
+    const taskId = 'collection' in sub ? sub.collection?.taskId : undefined;
+    expect(taskId).toBeTruthy();
+    const done = await finish(taskId!);
+    expect(done).toMatchObject({
+      state: 'completed',
+      collectionMode: 'metadata',
+      total: 2,
+      completed: 2,
+      failed: 0,
+    });
+    expect(source.resolve).toHaveBeenCalledWith(newAuthor.profileUrl);
+    expect(source.basicDetail).toHaveBeenCalledTimes(2);
+    expect(source.basicDetailWithMedia).not.toHaveBeenCalled();
+    expect(source.detail).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+
+    const creators = await cache.list();
+    const savedCreator = creators.items.find((c) => c.id === sub.creatorId);
+    expect(savedCreator).toMatchObject({
+      displayName: '元数据博主（已补全）',
+      avatarUrl,
+    });
+    expect(savedCreator?.metrics?.values.fans).toBe(12345);
+
+    const dbNotes = await db.xhsNote.findMany({
+      where: { creatorId: sub.creatorId },
+      orderBy: { id: 'asc' },
+    });
+    expect(dbNotes).toHaveLength(2);
+    for (const row of dbNotes) {
+      expect(row.publishTime).toBeGreaterThan(0);
+      expect(row.contentHtml).toBeNull();
+      expect(row.status).not.toBe('complete');
+    }
+
+    const cachedNotes = await cache.notes(sub.creatorId);
+    expect(cachedNotes.items).toHaveLength(2);
+    expect(
+      cachedNotes.items.find((n) => n.id === noteKey('meta-1'))?.metrics
+        ?.values,
+    ).toMatchObject({ likes: 42, collects: 19, shares: 5, comments: 11 });
+  });
+  it('tRPC refreshFull defaults to metadata mode without saving body or disk archive', async () => {
+    const config = new ConfigService({
+      auth: { code: 'synthetic-auth' },
+      platform: { url: '' },
+      feed: { updateDelayTime: 0 },
+    });
+    const save = jest.fn(async () => ({ alreadySaved: false }));
+    service.bindLocalSaver(async () => root, save);
+    source.basicDetail = jest.fn(async () => ({
+      authorId: author.id,
+      noteId: 'note-a',
+      kind: 'image-text' as const,
+      title: '合成笔记',
+      text: '不应保存正文',
+      publishedAt: 1760000300,
+      metrics: {
+        contract: XHS_ENGAGEMENT_CONTRACT,
+        source: 'detail-api' as const,
+        evidence: 'source-only' as const,
+        collectedAt: Date.now(),
+        values: { likes: 10, collects: 4, shares: 2, comments: 1 },
+      },
+    }));
+    const router = new TrpcRouter(
+      new TrpcService(db as any, config, {} as any),
+      db as any,
+      config,
+      {} as any,
+      cache,
+      service,
+    ).appRouter;
+    const caller = router.createCaller({ errorMsg: null, isLocalSave: true });
+    const receipt = await caller.xiaohongshu.refreshFull({
+      id: creatorId,
+      scope: 'all',
+    });
+    const done = await finish(receipt.taskId);
+    expect(done).toMatchObject({
+      state: 'completed',
+      collectionMode: 'metadata',
+      completed: 1,
+    });
+    const row = await db.xhsNote.findUnique({
+      where: { id: noteKey('note-a') },
+    });
+    expect(row?.contentHtml).toBeNull();
+    expect(row?.publishTime).toBe(1760000300);
+    expect(source.detail).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+  });
+  it('cached-only downloadNotes for creator B does not block behind creator A slow lane task', async () => {
+    const creatorB = randomUUID();
+    await db.xhsCreator.create({
+      data: {
+        id: creatorB,
+        externalAuthorId: 'author-b',
+        profileUrl: 'https://www.xiaohongshu.com/user/profile/author-b',
+        displayName: '博主B',
+        enabled: true,
+      },
+    });
+    const cachedNoteB = noteKey('cached-b');
+    await db.xhsNote.create({
+      data: {
+        id: cachedNoteB,
+        creatorId: creatorB,
+        title: '已缓存笔记B',
+        status: 'complete',
+        kind: 'image-text',
+        contentHtml: '<div id="js_content"><p>已缓存正文</p></div>',
+        publishTime: 1760000500,
+      },
+    });
+    let releaseA!: () => void;
+    let startedA = false;
+    (source.list as jest.Mock).mockImplementationOnce(async () => {
+      startedA = true;
+      await new Promise<void>((resolve) => {
+        releaseA = resolve;
+      });
+      return { authorId: author.id, nextCursor: null, notes: [] };
+    });
+    const save = jest.fn(async () => ({ alreadySaved: false }));
+    service.bindLocalSaver(async () => root, save);
+
+    const taskA = await service.refresh({ id: creatorId });
+    while (!startedA) await new Promise((r) => setTimeout(r, 5));
+
+    const taskB = await service.downloadNotes({
+      creatorId: creatorB,
+      noteIds: [cachedNoteB],
+    });
+    const doneB = await finish(taskB.taskId);
+    expect(doneB).toMatchObject({
+      state: 'completed',
+      total: 1,
+      completed: 1,
+    });
+    expect(save).toHaveBeenCalledTimes(1);
+    expect((await service.task({ taskId: taskA.taskId })).state).toBe(
+      'running',
+    );
+
+    releaseA();
+    const doneA = await finish(taskA.taskId);
+    expect(doneA.state).toBe('completed');
+  });
 });
 
 describe('Redbook split adapter', () => {
@@ -1969,6 +2198,7 @@ describe('Redbook split adapter', () => {
             user: { user_id: author.id },
             xsec_token: 'synthetic-secret',
             display_title: '列表',
+            interact_info: { liked_count: '128' },
           },
         ],
         has_more: false,
@@ -1992,7 +2222,9 @@ describe('Redbook split adapter', () => {
       author,
     });
     expect(await adapter.list(author.id, null)).toMatchObject({
-      notes: [{ noteId: 'note-a', title: '列表', publishedAt: 0 }],
+      notes: [
+        { noteId: 'note-a', title: '列表', publishedAt: 0, likedCount: 128 },
+      ],
     });
     expect(JSON.stringify(await adapter.list(author.id, null))).not.toContain(
       'synthetic-secret',

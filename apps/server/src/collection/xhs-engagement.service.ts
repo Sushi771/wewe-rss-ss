@@ -88,18 +88,16 @@ export class XhsEngagementService {
     limit?: number;
   }) {
     await this.target(input.creatorId, input.noteId);
-    return this.db.$transaction(async (tx) => {
-      const [metrics, creatorMetrics, comments] = await Promise.all([
-        readXhsMetrics(tx, 'note'),
-        readXhsMetrics(tx, 'creator'),
-        readXhsComments(tx, input.noteId, input.offset, input.limit),
-      ]);
-      return {
-        metrics: metrics.get(input.noteId) ?? null,
-        creatorMetrics: creatorMetrics.get(input.creatorId) ?? null,
-        ...comments,
-      };
-    });
+    const [metrics, creatorMetrics, comments] = await Promise.all([
+      readXhsMetrics(this.db, 'note', [input.noteId]),
+      readXhsMetrics(this.db, 'creator', [input.creatorId]),
+      readXhsComments(this.db, input.noteId, input.offset, input.limit),
+    ]);
+    return {
+      metrics: metrics.get(input.noteId) ?? null,
+      creatorMetrics: creatorMetrics.get(input.creatorId) ?? null,
+      ...comments,
+    };
   }
   async refreshMetrics(input: { creatorId: string; noteId?: string }) {
     const { creator, externalNote } = await this.target(

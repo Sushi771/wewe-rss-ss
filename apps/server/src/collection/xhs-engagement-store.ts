@@ -62,11 +62,26 @@ export async function saveXhsMetrics(
     ON CONFLICT(owner_kind,owner_id) DO UPDATE SET document=excluded.document
     WHERE json_extract(excluded.document,'$.collectedAt') >= json_extract(xhs_metric_snapshots.document,'$.collectedAt')`;
 }
-export async function readXhsMetrics(db: Db, kind: 'note' | 'creator') {
-  const rows = await db.$queryRaw<
-    Array<{ owner_id: string; document: string }>
-  >`
-    SELECT owner_id,document FROM xhs_metric_snapshots WHERE owner_kind=${kind}`;
+export async function readXhsMetrics(
+  db: Db,
+  kind: 'note' | 'creator',
+  ownerIds?: readonly string[],
+) {
+  let rows: Array<{ owner_id: string; document: string }> = [];
+  if (ownerIds !== undefined) {
+    const unique = [...new Set(ownerIds)];
+    for (let offset = 0; offset < unique.length; offset += 500) {
+      const batch = unique.slice(offset, offset + 500);
+      rows.push(
+        ...(await db.$queryRaw<Array<{ owner_id: string; document: string }>>`
+          SELECT owner_id,document FROM xhs_metric_snapshots
+          WHERE owner_kind=${kind} AND owner_id IN (${Prisma.join(batch)})`),
+      );
+    }
+  } else {
+    rows = await db.$queryRaw<Array<{ owner_id: string; document: string }>>`
+      SELECT owner_id,document FROM xhs_metric_snapshots WHERE owner_kind=${kind}`;
+  }
   return new Map(
     rows.map((r) => {
       const snapshot = JSON.parse(r.document) as XhsDiagnosedMetrics;

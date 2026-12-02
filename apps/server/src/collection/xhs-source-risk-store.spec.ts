@@ -4821,6 +4821,118 @@ describe('durable synthetic source risk fence', () => {
     runtime.onModuleDestroy();
   }, 40000);
 
+  it('keeps connectionStatus healthy during an active background request and lets foreground resolve cooperate without false risk rejection', async () => {
+    let releaseBg!: () => void;
+    let bgEntered = false;
+    const api = jest.fn(async (request: any) => {
+      if (!bgEntered) {
+        bgEntered = true;
+        await new Promise<void>((resolve) => {
+          releaseBg = resolve;
+        });
+      }
+      return {
+        status: 200,
+        url: request.url,
+        body: { success: true, code: 0, data: {} },
+      };
+    });
+    const runtime = new XhsSubscriptionRuntime({
+      enabled: () => true,
+      api,
+      requirePersistentRisk: true,
+      profileParser: () => ({
+        id: 'author',
+        name: 'Synthetic',
+        profileUrl: 'https://www.xiaohongshu.com/user/profile/author',
+      }),
+    });
+    const risk = new XhsSourceRiskStore(db as any);
+    runtime.bindRiskStore(risk);
+    await runtime.connectSession({
+      a1: 'synthetic-a1',
+      webSession: 'synthetic-session',
+    });
+    const url = 'https://www.xiaohongshu.com/user/profile/author';
+    const bg = runtime.withTaskScope(
+      { taskId: 'bg-task-1', creatorId: 'creator-1' },
+      () => runtime.resolve(url),
+    );
+    while (!bgEntered) await new Promise((resolve) => setImmediate(resolve));
+
+    // Active live background owner must not mark capability/connectionStatus unhealthy.
+    expect(await runtime.connectionStatus()).toMatchObject({
+      connected: true,
+      riskCode: undefined,
+    });
+
+    // Foreground resolve queues cleanly behind the in-flight background HTTP call.
+    const fg = runtime.resolve(url);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(api).toHaveBeenCalledTimes(1);
+
+    releaseBg();
+    await expect(bg).resolves.toMatchObject({ author: { id: 'author' } });
+    await expect(fg).resolves.toMatchObject({ author: { id: 'author' } });
+    expect(api).toHaveBeenCalledTimes(2);
+    expect(await risk.read()).toBeUndefined();
+    runtime.onModuleDestroy();
+  }, 40000);
+
+  it('waits out sourceCooldown before opening the risk fence so background cooldown yields to foreground calls', async () => {
+    const order: string[] = [];
+    let cooldownUntil = Date.now() + 200;
+    const api = jest.fn(async (request: any) => {
+      order.push(request.url.includes('fg-author') ? 'fg' : 'bg');
+      return {
+        status: 200,
+        url: request.url,
+        body: { success: true, code: 0, data: {} },
+      };
+    });
+    const runtime = new XhsSubscriptionRuntime({
+      enabled: () => true,
+      api,
+      requirePersistentRisk: true,
+      profileParser: (_raw, id) => ({
+        id,
+        name: id,
+        profileUrl: `https://www.xiaohongshu.com/user/profile/${id}`,
+      }),
+    });
+    const risk = new XhsSourceRiskStore(db as any);
+    runtime.bindRiskStore(risk);
+    runtime.bindSourceCooldown(async () =>
+      Math.max(0, cooldownUntil - Date.now()),
+    );
+    await runtime.connectSession({
+      a1: 'synthetic-a1',
+      webSession: 'synthetic-session',
+    });
+
+    const bg = runtime.withTaskScope(
+      { taskId: 'bg-task-2', creatorId: 'creator-2' },
+      () =>
+        runtime.resolve('https://www.xiaohongshu.com/user/profile/bg-author'),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    // During cooldown, risk fence must NOT be held open.
+    expect(await risk.read()).toBeUndefined();
+    expect(api).not.toHaveBeenCalled();
+
+    // Foreground arrives while background is cooling down; clear cooldown and verify foreground wins first.
+    const fg = runtime.resolve(
+      'https://www.xiaohongshu.com/user/profile/fg-author',
+    );
+    cooldownUntil = 0;
+
+    await expect(fg).resolves.toMatchObject({ author: { id: 'fg-author' } });
+    await expect(bg).resolves.toMatchObject({ author: { id: 'bg-author' } });
+    expect(order).toEqual(['fg', 'bg']);
+    expect(await risk.read()).toBeUndefined();
+    runtime.onModuleDestroy();
+  }, 40000);
+
   it.each([
     ['XHS_SOURCE_UNKNOWN_REJECTION_BLOCKED', 'blocked'],
     ['XHS_REQUEST_BUDGET_EXHAUSTED', 'clear'],

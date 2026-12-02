@@ -666,6 +666,61 @@ export class XhsSubscriptionRuntime
     charge?: Charge,
     scoped?: TaskSourceScope,
   ) => Promise<T>;
+  private readonly activeRiskOwners = new Set<string>();
+  private sourceCooldown?: () => Promise<number>;
+  private foregroundWaiters = 0;
+  private activeForegroundCount = 0;
+  private foregroundIdleResolvers: Array<() => void> = [];
+  private readonly activeBackgroundSessions = new Set<Promise<void>>();
+  bindSourceCooldown(readDelayMs: () => Promise<number>) {
+    this.sourceCooldown ??= readDelayMs;
+  }
+  private waitForForegroundIdle(): Promise<void> {
+    if (this.foregroundWaiters === 0 && this.activeForegroundCount === 0)
+      return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        this.sessionAbort.signal.removeEventListener('abort', done);
+        const index = this.foregroundIdleResolvers.indexOf(done);
+        if (index >= 0) this.foregroundIdleResolvers.splice(index, 1);
+        resolve();
+      };
+      this.foregroundIdleResolvers.push(done);
+      this.sessionAbort.signal.addEventListener('abort', done, { once: true });
+      if (this.sessionAbort.signal.aborted) done();
+    });
+  }
+  private notifyForegroundIdle() {
+    if (this.foregroundWaiters > 0 || this.activeForegroundCount > 0) return;
+    const waiters = this.foregroundIdleResolvers.splice(0);
+    for (const resolve of waiters) resolve();
+  }
+  private async waitForCooldownBeforeRisk(isBackground: boolean) {
+    for (;;) {
+      if (isBackground) {
+        while (this.foregroundWaiters > 0 || this.activeForegroundCount > 0) {
+          await this.waitForForegroundIdle();
+          this.requireSession();
+        }
+      }
+      if (!this.sourceCooldown) return;
+      let delay = 0;
+      try {
+        delay = await this.sourceCooldown();
+      } catch {
+        return;
+      }
+      if (!Number.isFinite(delay) || delay <= 0) {
+        if (
+          isBackground &&
+          (this.foregroundWaiters > 0 || this.activeForegroundCount > 0)
+        )
+          continue;
+        return;
+      }
+      await this.waitForSourceRate(Math.min(250, delay));
+    }
+  }
   bindSourceAdmission(
     admit: (
       alreadyBudgeted: boolean,
@@ -1867,7 +1922,17 @@ export class XhsSubscriptionRuntime
     }
     if (this.riskStore) {
       try {
-        this.persistedRisk = await this.riskStore.read();
+        const persisted = await this.riskStore.read();
+        if (
+          persisted === 'XHS_SOURCE_RISK_REVIEW_REQUIRED' &&
+          this.activeRiskOwners.size > 0
+        ) {
+          const owner = await this.riskStore.readPendingOwner?.();
+          this.persistedRisk =
+            owner && this.activeRiskOwners.has(owner) ? undefined : persisted;
+        } else {
+          this.persistedRisk = persisted;
+        }
         if (!this.persistedRisk && this.stopCode) {
           this.stopCode = undefined;
           if (this.sessionAbort.signal.aborted && this.cookies) {
@@ -2169,275 +2234,336 @@ export class XhsSubscriptionRuntime
     }
     if (!this.riskStore && this.options.requirePersistentRisk)
       throw new XhsPreDispatchError('XHS_SOURCE_RISK_UNAVAILABLE');
-    let riskOwner: string | undefined;
-    if (
-      this.riskStore &&
+    const taskScope = this.taskSourceContext.getStore();
+    const needsRiskGate =
+      !!this.riskStore &&
       !this.limitedRecoveryScope.getStore() &&
       !this.wholeSourceGroup.getStore() &&
       !this.reviewedSingle.getStore() &&
       !this.reviewedContext.getStore() &&
-      !fullHistoryContext.getStore()
-    ) {
-      try {
-        riskOwner = await this.riskStore.begin(
-          this.taskSourceContext.getStore(),
-        );
-      } catch (error) {
-        const code =
-          error instanceof XhsSubscriptionError
-            ? error.code
-            : 'XHS_SOURCE_RISK_UNAVAILABLE';
-        // A live concurrent operation also owns a pending fence. Reject this
-        // caller without poisoning the owner; a crash leaves the fence durable.
-        if (code !== 'XHS_SOURCE_RISK_REVIEW_REQUIRED') this.stopCode = code;
-        throw new XhsPreDispatchError(code);
+      !fullHistoryContext.getStore();
+    const isBackground = !!taskScope;
+    let releaseTurn: (() => void) | undefined;
+    if (needsRiskGate) {
+      if (!isBackground) {
+        this.foregroundWaiters++;
+        let movedToActive = false;
+        try {
+          while (this.activeBackgroundSessions.size > 0) {
+            await Promise.all([...this.activeBackgroundSessions]);
+            this.requireSession();
+          }
+          this.activeForegroundCount++;
+          movedToActive = true;
+          this.foregroundWaiters--;
+          releaseTurn = () => {
+            this.activeForegroundCount--;
+            this.notifyForegroundIdle();
+          };
+          await this.waitForCooldownBeforeRisk(false);
+        } catch (error) {
+          if (!movedToActive) {
+            this.foregroundWaiters--;
+            this.notifyForegroundIdle();
+          } else {
+            releaseTurn?.();
+          }
+          if (error instanceof XhsSubscriptionError)
+            throw new XhsPreDispatchError(error.code);
+          throw error;
+        }
+      } else {
+        try {
+          await this.waitForCooldownBeforeRisk(true);
+        } catch (error) {
+          if (error instanceof XhsSubscriptionError)
+            throw new XhsPreDispatchError(error.code);
+          throw error;
+        }
+        let resolveBg!: () => void;
+        const bgPromise = new Promise<void>((resolve) => {
+          resolveBg = resolve;
+        });
+        this.activeBackgroundSessions.add(bgPromise);
+        releaseTurn = () => {
+          this.activeBackgroundSessions.delete(bgPromise);
+          resolveBg();
+        };
       }
     }
-    const taskScope = this.taskSourceContext.getStore();
-    if (taskScope) {
-      taskScope.owner = riskOwner;
-      taskScope.current = undefined;
-    }
+    let riskOwner: string | undefined;
+    let trackedOwner: string | undefined;
     try {
-      const result = await operation();
-      if (generation !== this.generation) return failure('XHS_SESSION_CHANGED');
-      this.requireSession();
-      if (riskOwner) {
-        const owner = riskOwner;
-        riskOwner = undefined;
+      if (needsRiskGate) {
         try {
-          await this.riskStore!.finish(owner);
-        } catch {
-          this.stopCode = 'XHS_SOURCE_RISK_UNAVAILABLE';
-          return failure(this.stopCode);
-        }
-        this.persistedRisk = undefined;
-      }
-      if (
-        !this.limitedRecoveryScope.getStore() &&
-        !this.wholeSourceGroup.getStore() &&
-        !this.reviewedSingle.getStore() &&
-        !this.reviewedContext.getStore()
-      )
-        this.verified = true;
-      return result;
-    } catch (error) {
-      if (
-        taskScope?.diagnostic &&
-        error instanceof RedbookPauseError &&
-        typeof error.httpStatus === 'number' &&
-        Number.isInteger(error.httpStatus) &&
-        error.httpStatus >= 100 &&
-        error.httpStatus <= 599
-      )
-        taskScope.diagnostic.httpStatus = error.httpStatus;
-      if (
-        taskScope?.diagnostic &&
-        error instanceof RedbookTransportDiagnosticError
-      ) {
-        taskScope.diagnostic.transportFailure = error.transportFailure;
-        if (error.nativeCode)
-          taskScope.diagnostic.nativeCode = error.nativeCode;
-        if (error.notSent) taskScope.diagnostic.dispatched = false;
-      }
-      if (
-        riskOwner &&
-        taskScope?.current?.owner === riskOwner &&
-        taskScope.current.phase === 'media' &&
-        !taskScope.current.isolatedUnknown &&
-        this.scopedMediaFailure &&
-        error instanceof XhsMediaError &&
-        ['XHS_MEDIA_TRANSPORT_FAILED', 'XHS_MEDIA_TIMEOUT'].includes(error.code)
-      ) {
-        try {
-          await this.scopedMediaFailure(taskScope.current);
-          taskScope.current.isolatedUnknown = true;
-        } catch {
-          /* unknown or unconfirmed storage remains globally fenced */
+          riskOwner = await this.riskStore!.begin(taskScope);
+          trackedOwner = riskOwner;
+          this.activeRiskOwners.add(riskOwner);
+        } catch (error) {
+          const code =
+            error instanceof XhsSubscriptionError
+              ? error.code
+              : 'XHS_SOURCE_RISK_UNAVAILABLE';
+          // A live concurrent operation also owns a pending fence. Reject this
+          // caller without poisoning the owner; a crash leaves the fence durable.
+          if (code !== 'XHS_SOURCE_RISK_REVIEW_REQUIRED') this.stopCode = code;
+          throw new XhsPreDispatchError(code);
         }
       }
-      if (
-        error instanceof RedbookPauseError &&
-        [
-          'authentication',
-          'verification',
-          'unknown_rejection',
-          'permission',
-          'signature',
-          'rate_limit',
-        ].includes(error.reason)
-      ) {
-        this.platformFailureVersion++;
-        this.stopCode = `XHS_SOURCE_${error.reason.toUpperCase()}_BLOCKED`;
-        if (error.reason === 'authentication') {
-          this.persistence.needsReconnect = true;
+      if (taskScope) {
+        taskScope.owner = riskOwner;
+        taskScope.current = undefined;
+      }
+      try {
+        const result = await operation();
+        if (generation !== this.generation)
+          return failure('XHS_SESSION_CHANGED');
+        this.requireSession();
+        if (riskOwner) {
+          const owner = riskOwner;
+          riskOwner = undefined;
           try {
-            await this.options.vault?.markExpired?.();
+            await this.riskStore!.finish(owner);
           } catch {
-            this.persistence.restoreFailed = true;
+            this.stopCode = 'XHS_SOURCE_RISK_UNAVAILABLE';
+            return failure(this.stopCode);
+          }
+          this.persistedRisk = undefined;
+        }
+        if (
+          !this.limitedRecoveryScope.getStore() &&
+          !this.wholeSourceGroup.getStore() &&
+          !this.reviewedSingle.getStore() &&
+          !this.reviewedContext.getStore()
+        )
+          this.verified = true;
+        return result;
+      } catch (error) {
+        if (
+          taskScope?.diagnostic &&
+          error instanceof RedbookPauseError &&
+          typeof error.httpStatus === 'number' &&
+          Number.isInteger(error.httpStatus) &&
+          error.httpStatus >= 100 &&
+          error.httpStatus <= 599
+        )
+          taskScope.diagnostic.httpStatus = error.httpStatus;
+        if (
+          taskScope?.diagnostic &&
+          error instanceof RedbookTransportDiagnosticError
+        ) {
+          taskScope.diagnostic.transportFailure = error.transportFailure;
+          if (error.nativeCode)
+            taskScope.diagnostic.nativeCode = error.nativeCode;
+          if (error.notSent) taskScope.diagnostic.dispatched = false;
+        }
+        if (
+          riskOwner &&
+          taskScope?.current?.owner === riskOwner &&
+          taskScope.current.phase === 'media' &&
+          !taskScope.current.isolatedUnknown &&
+          this.scopedMediaFailure &&
+          error instanceof XhsMediaError &&
+          ['XHS_MEDIA_TRANSPORT_FAILED', 'XHS_MEDIA_TIMEOUT'].includes(
+            error.code,
+          )
+        ) {
+          try {
+            await this.scopedMediaFailure(taskScope.current);
+            taskScope.current.isolatedUnknown = true;
+          } catch {
+            /* unknown or unconfirmed storage remains globally fenced */
           }
         }
-        this.verified = false;
-        this.sessionAbort.abort();
-        this.transientMedia.clear();
-        this.adapter.clearAccessContext();
-      }
-      const isolatedPhase =
-        riskOwner &&
-        !this.stopCode &&
-        taskScope?.current?.owner === riskOwner &&
-        taskScope.current.isolatedUnknown &&
-        (taskScope.current.phase === 'media'
-          ? error instanceof XhsMediaError &&
-            ['XHS_MEDIA_TRANSPORT_FAILED', 'XHS_MEDIA_TIMEOUT'].includes(
-              error.code,
-            )
-          : error instanceof RedbookPauseError && error.reason === 'transport')
-          ? taskScope.current.phase
-          : undefined;
-      if (isolatedPhase) {
-        riskOwner = undefined;
-        this.persistedRisk = undefined;
-      }
-      // A failed pre-dispatch Prisma transaction has no reliable commit receipt.
-      // Preserve its pending owner for local review instead of recording a
-      // platform restriction or releasing an unconfirmed reservation.
-      const localTransactionUncertain =
-        !!riskOwner &&
-        admission?.failureBeforeDispatch === true &&
-        admission.failure instanceof Prisma.PrismaClientKnownRequestError &&
-        admission.failure.code === 'P2028' &&
-        !this.stopCode;
-      let localAdmissionSettled = false;
-      if (
-        localTransactionUncertain &&
-        taskScope &&
-        taskScope.current &&
-        taskScope.current.owner === riskOwner &&
-        taskScope.current.phase === 'detail' &&
-        taskScope.current.preflightConfirmed === true &&
-        taskScope.diagnostic?.guardStage === 'source-admission' &&
-        this.scopedLocalAdmissionFailure
-      ) {
-        try {
-          await this.scopedLocalAdmissionFailure(taskScope.current);
-          localAdmissionSettled = true;
+        if (
+          error instanceof RedbookPauseError &&
+          [
+            'authentication',
+            'verification',
+            'unknown_rejection',
+            'permission',
+            'signature',
+            'rate_limit',
+          ].includes(error.reason)
+        ) {
+          this.platformFailureVersion++;
+          this.stopCode = `XHS_SOURCE_${error.reason.toUpperCase()}_BLOCKED`;
+          if (error.reason === 'authentication') {
+            this.persistence.needsReconnect = true;
+            try {
+              await this.options.vault?.markExpired?.();
+            } catch {
+              this.persistence.restoreFailed = true;
+            }
+          }
+          this.verified = false;
+          this.sessionAbort.abort();
+          this.transientMedia.clear();
+          this.adapter.clearAccessContext();
+        }
+        const isolatedPhase =
+          riskOwner &&
+          !this.stopCode &&
+          taskScope?.current?.owner === riskOwner &&
+          taskScope.current.isolatedUnknown &&
+          (taskScope.current.phase === 'media'
+            ? error instanceof XhsMediaError &&
+              ['XHS_MEDIA_TRANSPORT_FAILED', 'XHS_MEDIA_TIMEOUT'].includes(
+                error.code,
+              )
+            : error instanceof RedbookPauseError &&
+              error.reason === 'transport')
+            ? taskScope.current.phase
+            : undefined;
+        if (isolatedPhase) {
           riskOwner = undefined;
           this.persistedRisk = undefined;
-        } catch {
-          /* retain pending owner when proof or settlement fails */
         }
-      }
-      if (localTransactionUncertain && !localAdmissionSettled) {
-        riskOwner = undefined;
-        this.persistedRisk = 'XHS_SOURCE_RISK_REVIEW_REQUIRED';
-      }
-      let confirmedFullDetailMismatch = false;
-      const fullNote = this.fullHistoryNote.getStore();
-      const detailReceipt = admission?.receivedFullDetail;
-      if (
-        full &&
-        fullNote &&
-        detailReceipt &&
-        detailReceipt.reviewId === full.reviewId &&
-        detailReceipt.taskId === full.jobId &&
-        detailReceipt.creatorId === full.creatorId &&
-        detailReceipt.target === fullNote &&
-        this.fullHistoryReader &&
-        !this.wholeSourceGroup.getStore() &&
-        !this.stopCode &&
-        error instanceof XhsDetailIdentityMismatchError
-      ) {
-        let receivedProof = false;
-        try {
+        // A failed pre-dispatch Prisma transaction has no reliable commit receipt.
+        // Preserve its pending owner for local review instead of recording a
+        // platform restriction or releasing an unconfirmed reservation.
+        const localTransactionUncertain =
+          !!riskOwner &&
+          admission?.failureBeforeDispatch === true &&
+          admission.failure instanceof Prisma.PrismaClientKnownRequestError &&
+          admission.failure.code === 'P2028' &&
+          !this.stopCode;
+        let localAdmissionSettled = false;
+        if (
+          localTransactionUncertain &&
+          taskScope &&
+          taskScope.current &&
+          taskScope.current.owner === riskOwner &&
+          taskScope.current.phase === 'detail' &&
+          taskScope.current.preflightConfirmed === true &&
+          taskScope.diagnostic?.guardStage === 'source-admission' &&
+          this.scopedLocalAdmissionFailure
+        ) {
+          try {
+            await this.scopedLocalAdmissionFailure(taskScope.current);
+            localAdmissionSettled = true;
+            riskOwner = undefined;
+            this.persistedRisk = undefined;
+          } catch {
+            /* retain pending owner when proof or settlement fails */
+          }
+        }
+        if (localTransactionUncertain && !localAdmissionSettled) {
+          riskOwner = undefined;
+          this.persistedRisk = 'XHS_SOURCE_RISK_REVIEW_REQUIRED';
+        }
+        let confirmedFullDetailMismatch = false;
+        const fullNote = this.fullHistoryNote.getStore();
+        const detailReceipt = admission?.receivedFullDetail;
+        if (
+          full &&
+          fullNote &&
+          detailReceipt &&
+          detailReceipt.reviewId === full.reviewId &&
+          detailReceipt.taskId === full.jobId &&
+          detailReceipt.creatorId === full.creatorId &&
+          detailReceipt.target === fullNote &&
+          this.fullHistoryReader &&
+          !this.wholeSourceGroup.getStore() &&
+          !this.stopCode &&
+          error instanceof XhsDetailIdentityMismatchError
+        ) {
+          let receivedProof = false;
+          try {
+            this.assertFullScopeSession(full.sessionBinding);
+            receivedProof = await this.fullHistoryReader(async (tx) => {
+              const received = await tx.$queryRawUnsafe<
+                Array<{ operation_id: string; outcome: string }>
+              >(
+                "SELECT operation_id,outcome FROM xhs_unbound_owner_requests WHERE operation_id=? AND review_id=? AND task_id=? AND creator_id=? AND phase='detail' AND logical_target=?",
+                detailReceipt.operationId,
+                full.reviewId,
+                full.jobId,
+                full.creatorId,
+                fullNote,
+              );
+              const risk = await tx.$queryRawUnsafe<
+                Array<{
+                  state: string;
+                  owner: string | null;
+                  code: string | null;
+                  http_status: number | null;
+                  endpoint: string | null;
+                }>
+              >(
+                "SELECT state,owner,code,http_status,endpoint FROM xhs_source_risk WHERE id='source'",
+              );
+              return (
+                received.length === 1 &&
+                received[0].outcome === 'response-received' &&
+                risk.length === 1 &&
+                risk[0].state === 'clear' &&
+                risk[0].owner === null &&
+                risk[0].code === null &&
+                risk[0].http_status === null &&
+                risk[0].endpoint === null
+              );
+            });
+          } catch {
+            // No proof of this exact settled response: retain the ordinary stop.
+          }
+          if (generation !== this.generation)
+            return failure('XHS_SESSION_CHANGED');
+          if (this.stopCode) return failure(this.stopCode);
           this.assertFullScopeSession(full.sessionBinding);
-          receivedProof = await this.fullHistoryReader(async (tx) => {
-            const received = await tx.$queryRawUnsafe<
-              Array<{ operation_id: string; outcome: string }>
-            >(
-              "SELECT operation_id,outcome FROM xhs_unbound_owner_requests WHERE operation_id=? AND review_id=? AND task_id=? AND creator_id=? AND phase='detail' AND logical_target=?",
-              detailReceipt.operationId,
-              full.reviewId,
-              full.jobId,
-              full.creatorId,
-              fullNote,
+          confirmedFullDetailMismatch = receivedProof;
+        }
+        const safeDetailMismatch =
+          confirmedFullDetailMismatch ||
+          (!!riskOwner &&
+            !this.wholeSourceGroup.getStore() &&
+            !this.stopCode &&
+            error instanceof XhsDetailIdentityMismatchError &&
+            taskScope?.current?.owner === riskOwner &&
+            taskScope.current.phase === 'detail' &&
+            taskScope.current.confirmedResponse === true);
+        if (riskOwner) {
+          // Only genuine platform-level stops (set on this.stopCode by RedbookPauseError
+          // auth/verification/rate_limit/permission/signature/unknown_rejection) block
+          // global xhs_source_risk. Single-note parse/detail/media/transport failures
+          // release the source gate cleanly so remaining notes/creators continue.
+          const code = this.stopCode;
+          try {
+            await this.riskStore!.finish(
+              riskOwner,
+              code,
+              code && error instanceof RedbookPauseError
+                ? { status: error.httpStatus, endpoint: error.endpoint }
+                : undefined,
             );
-            const risk = await tx.$queryRawUnsafe<
-              Array<{
-                state: string;
-                owner: string | null;
-                code: string | null;
-                http_status: number | null;
-                endpoint: string | null;
-              }>
-            >(
-              "SELECT state,owner,code,http_status,endpoint FROM xhs_source_risk WHERE id='source'",
-            );
-            return (
-              received.length === 1 &&
-              received[0].outcome === 'response-received' &&
-              risk.length === 1 &&
-              risk[0].state === 'clear' &&
-              risk[0].owner === null &&
-              risk[0].code === null &&
-              risk[0].http_status === null &&
-              risk[0].endpoint === null
-            );
-          });
-        } catch {
-          // No proof of this exact settled response: retain the ordinary stop.
+            this.persistedRisk = code;
+          } catch {
+            this.stopCode = 'XHS_SOURCE_RISK_UNAVAILABLE';
+            return failure(this.stopCode);
+          }
         }
         if (generation !== this.generation)
           return failure('XHS_SESSION_CHANGED');
-        if (this.stopCode) return failure(this.stopCode);
-        this.assertFullScopeSession(full.sessionBinding);
-        confirmedFullDetailMismatch = receivedProof;
+        if (!this.enabled()) return failure('XHS_LIVE_ACCESS_DISABLED');
+        if (isolatedPhase) throw new XhsTaskSourceUnknownError(isolatedPhase);
+        if (localAdmissionSettled)
+          throw new XhsPreDispatchError('XHS_LOCAL_PRE_DISPATCH_FAILED');
+        if (safeDetailMismatch)
+          throw new XhsSourceParseError('XHS_DETAIL_PARSE_FAILED');
+        if (
+          error instanceof RedbookPreDispatchError ||
+          (error instanceof RedbookPauseError &&
+            error.reason === 'configuration')
+        )
+          throw new XhsPreDispatchError('XHS_LOCAL_PRE_DISPATCH_FAILED');
+        // RedbookClient intentionally wraps transport failures. Preserve only the
+        // local pre-dispatch admission result, never provider text or responses.
+        if (!this.stopCode && admission?.failure) throw admission.failure;
+        throw error;
       }
-      const safeDetailMismatch =
-        confirmedFullDetailMismatch ||
-        (!!riskOwner &&
-          !this.wholeSourceGroup.getStore() &&
-          !this.stopCode &&
-          error instanceof XhsDetailIdentityMismatchError &&
-          taskScope?.current?.owner === riskOwner &&
-          taskScope.current.phase === 'detail' &&
-          taskScope.current.confirmedResponse === true);
-      if (riskOwner) {
-        // Only genuine platform-level stops (set on this.stopCode by RedbookPauseError
-        // auth/verification/rate_limit/permission/signature/unknown_rejection) block
-        // global xhs_source_risk. Single-note parse/detail/media/transport failures
-        // release the source gate cleanly so remaining notes/creators continue.
-        const code = this.stopCode;
-        try {
-          await this.riskStore!.finish(
-            riskOwner,
-            code,
-            code && error instanceof RedbookPauseError
-              ? { status: error.httpStatus, endpoint: error.endpoint }
-              : undefined,
-          );
-          this.persistedRisk = code;
-        } catch {
-          this.stopCode = 'XHS_SOURCE_RISK_UNAVAILABLE';
-          return failure(this.stopCode);
-        }
-      }
-      if (generation !== this.generation) return failure('XHS_SESSION_CHANGED');
-      if (!this.enabled()) return failure('XHS_LIVE_ACCESS_DISABLED');
-      if (isolatedPhase) throw new XhsTaskSourceUnknownError(isolatedPhase);
-      if (localAdmissionSettled)
-        throw new XhsPreDispatchError('XHS_LOCAL_PRE_DISPATCH_FAILED');
-      if (safeDetailMismatch)
-        throw new XhsSourceParseError('XHS_DETAIL_PARSE_FAILED');
-      if (
-        error instanceof RedbookPreDispatchError ||
-        (error instanceof RedbookPauseError && error.reason === 'configuration')
-      )
-        throw new XhsPreDispatchError('XHS_LOCAL_PRE_DISPATCH_FAILED');
-      // RedbookClient intentionally wraps transport failures. Preserve only the
-      // local pre-dispatch admission result, never provider text or responses.
-      if (!this.stopCode && admission?.failure) throw admission.failure;
-      throw error;
+    } finally {
+      if (trackedOwner) this.activeRiskOwners.delete(trackedOwner);
+      releaseTurn?.();
     }
   }
   private async restoreContext(

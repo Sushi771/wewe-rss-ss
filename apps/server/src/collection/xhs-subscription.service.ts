@@ -84,6 +84,7 @@ function safeFailureKind(
   return error instanceof Error ? 'Error' : 'Other';
 }
 import { saveXhsMetrics } from './xhs-engagement-store';
+import { XHS_ENGAGEMENT_CONTRACT } from './xhs-engagement-contract';
 import { selectMissingBasic } from './xhs-missing-basic';
 import type { XhsMetricSnapshot, XhsSavedComment } from '@wewe-rss/shared';
 import type { inspectLimitedRecovery } from './xhs-limited-recovery-inspect';
@@ -95,6 +96,7 @@ export type XhsListedNote = {
   title: string;
   publishedAt: number;
   kind: 'image-text' | 'video';
+  likedCount?: number;
 };
 /** Trusted internal adapter only. Tokens/credentials remain inside the adapter. */
 export interface XhsSubscriptionSource {
@@ -286,6 +288,8 @@ type Task = XhsSubscriptionTask & {
   selectedIds?: string[];
   selectionComplete?: boolean;
   basicOnly?: boolean;
+  metadataOnly?: boolean;
+  profileChecked?: boolean;
   basicResults?: Record<string, 'complete' | 'missing'>;
   basicImageChecks?: Record<
     string,
@@ -948,6 +952,7 @@ export class XhsSubscriptionService implements OnModuleInit {
           id: subscribed.creatorId,
           scope: 'all',
           basicOnly: true,
+          metadataOnly: true,
           reuseCompleteCache: true,
         },
         startAfter,
@@ -1032,6 +1037,7 @@ export class XhsSubscriptionService implements OnModuleInit {
       noteIds?: string[];
       reuseCompleteCache?: boolean;
       basicOnly?: boolean;
+      metadataOnly?: boolean;
       carriedBasicResults?: Record<string, 'complete' | 'missing'>;
     },
     startAfter?: Promise<boolean>,
@@ -1070,7 +1076,8 @@ export class XhsSubscriptionService implements OnModuleInit {
         ))
     )
       return reject('XHS_SELECTION_INVALID');
-    if (input.reuseCompleteCache && scope !== 'selected' && !input.basicOnly)
+    const basicOnly = input.basicOnly || input.metadataOnly;
+    if (input.reuseCompleteCache && scope !== 'selected' && !basicOnly)
       return reject('XHS_SELECTION_INVALID');
     return this.enqueue(
       'list',
@@ -1084,8 +1091,11 @@ export class XhsSubscriptionService implements OnModuleInit {
       ids,
       startAfter,
       input.reuseCompleteCache,
-      input.basicOnly,
+      basicOnly,
       input.carriedBasicResults,
+      undefined,
+      undefined,
+      input.metadataOnly,
     );
   }
   /** A scheduled list-only task uses the existing basic round identity. */
@@ -1396,12 +1406,16 @@ export class XhsSubscriptionService implements OnModuleInit {
     const ids = [...new Set(input.noteIds)];
     if (!ids.length || ids.some((id) => !id || id.length > 300))
       return reject('XHS_SELECTION_INVALID');
+    let allCached = true;
     for (let offset = 0; offset < ids.length; offset += 100) {
       const batch = ids.slice(offset, offset + 100);
-      const count = await this.db.xhsNote.count({
+      const rows = await this.db.xhsNote.findMany({
         where: { creatorId: input.creatorId, id: { in: batch } },
+        select: { id: true, status: true, contentHtml: true },
       });
-      if (count !== batch.length) return reject('XHS_SELECTION_INVALID');
+      if (rows.length !== batch.length) return reject('XHS_SELECTION_INVALID');
+      if (rows.some((row) => row.status !== 'complete' || !row.contentHtml))
+        allCached = false;
     }
     if (!this.reserve || !this.save)
       return reject('XHS_LOCAL_SAVE_UNAVAILABLE');
@@ -1421,7 +1435,25 @@ export class XhsSubscriptionService implements OnModuleInit {
       )
         return reject('XHS_RESUME_DIRECTORY_CHANGED');
     }
-    return this.enqueue('download', input.creatorId, ids, directory);
+    return this.enqueue(
+      'download',
+      input.creatorId,
+      ids,
+      directory,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      allCached,
+    );
   }
   private async persist(t: Task) {
     const snapshot = JSON.parse(JSON.stringify(t)) as Task;
@@ -1543,6 +1575,8 @@ export class XhsSubscriptionService implements OnModuleInit {
         | 'XHS_SCHEDULE_MEDIA_BINDING_REQUIRED';
     },
     batchItem?: { batchId: string; position: number; creatorId: string },
+    metadataOnly?: boolean,
+    localOnly?: boolean,
   ) {
     await this.readyForMutation();
     await assertChannelRunnable(
@@ -1589,6 +1623,8 @@ export class XhsSubscriptionService implements OnModuleInit {
       selectedIds: selectedIds ?? checkpoint?.selectedIds,
       reuseCompleteCache: reuseCompleteCache ?? checkpoint?.reuseCompleteCache,
       basicOnly: basicOnly ?? checkpoint?.basicOnly,
+      metadataOnly: metadataOnly ?? checkpoint?.metadataOnly,
+      profileChecked: checkpoint?.profileChecked,
       basicResults: carriedBasicResults ?? checkpoint?.basicResults,
       cacheResults: carriedBasicResults
         ? Object.fromEntries(
@@ -1723,7 +1759,11 @@ export class XhsSubscriptionService implements OnModuleInit {
     }
     // Do not wait for a different creator's interactive archive or batch
     // barrier. Shared source ownership and dispatch budgets still gate every call.
-    const work = (managedClock ? Promise.resolve() : this.lane)
+    // Local-only cached downloads need zero XHS network calls and can execute
+    // per-creator without waiting behind another creator's background sync.
+    const bypassGlobalLane =
+      managedClock || (localOnly === true && !startAfter);
+    const work = (bypassGlobalLane ? Promise.resolve() : this.lane)
       .then(async () => {
         if (startAfter && !(await startAfter)) {
           t.state = 'cancelled';
@@ -1735,7 +1775,10 @@ export class XhsSubscriptionService implements OnModuleInit {
           }
           return;
         }
-        if (process.env.WEWE_MANAGED_RUNTIME_MODE !== 'scheduled-dual-v1')
+        if (
+          !bypassGlobalLane &&
+          process.env.WEWE_MANAGED_RUNTIME_MODE !== 'scheduled-dual-v1'
+        )
           return this.run(t, directory);
         const previous = this.creatorRuns.get(creatorId) ?? Promise.resolve();
         const run = previous.then(() => this.run(t, directory));
@@ -1754,7 +1797,7 @@ export class XhsSubscriptionService implements OnModuleInit {
       .catch(() => {
         /* persisted checkpoint remains recoverable; do not replay */
       });
-    if (!managedClock) this.lane = work;
+    if (!bypassGlobalLane) this.lane = work;
     return { taskId: t.taskId, creatorId };
   }
   private async loadTask(taskId: string): Promise<Task> {
@@ -2019,9 +2062,11 @@ export class XhsSubscriptionService implements OnModuleInit {
       collectionStage: t.collectionStage,
       collectionScope: t.collectionScope,
       collectionMode: t.collectDetails
-        ? t.basicOnly
-          ? 'basic'
-          : 'full'
+        ? t.metadataOnly
+          ? 'metadata'
+          : t.basicOnly
+            ? 'basic'
+            : 'full'
         : undefined,
       state,
       total: t.total,
@@ -2342,6 +2387,82 @@ export class XhsSubscriptionService implements OnModuleInit {
         )
       : this.runTask(t, directory);
   }
+  private async ensureMetadataProfile(t: Task, creator: XhsCreator) {
+    if (t.profileChecked || !creator.externalAuthorId || !this.source?.resolve)
+      return;
+    const snapshots = await this.db.$queryRaw<
+      Array<{ owner_kind: string; document: string }>
+    >`SELECT owner_kind,document FROM xhs_metric_snapshots WHERE owner_id=${creator.id} AND owner_kind IN ('creator','creator-avatar')`;
+    let hasAvatar = false;
+    let hasFans = false;
+    for (const row of snapshots) {
+      try {
+        const doc = JSON.parse(row.document);
+        if (
+          row.owner_kind === 'creator-avatar' &&
+          safeXhsAvatarUrl(doc?.avatarUrl)
+        )
+          hasAvatar = true;
+        if (
+          row.owner_kind === 'creator' &&
+          Number.isSafeInteger(doc?.values?.fans) &&
+          doc.values.fans >= 0
+        )
+          hasFans = true;
+      } catch {
+        /* refresh incomplete snapshot */
+      }
+    }
+    const hasContext = this.source.hasAuthorContext
+      ? this.source.hasAuthorContext(creator.externalAuthorId)
+      : true;
+    if (hasAvatar && hasFans && hasContext) {
+      t.profileChecked = true;
+      return;
+    }
+    try {
+      const resolved = await this.source.resolve(
+        `https://www.xiaohongshu.com/user/profile/${creator.externalAuthorId}`,
+      );
+      if (!active(t)) return;
+      if (
+        resolved.inputKind === 'profile' &&
+        resolved.author?.id === creator.externalAuthorId
+      ) {
+        const name = resolved.author.name?.trim();
+        const avatar = safeXhsAvatarUrl(resolved.author.avatarUrl);
+        await this.write(8192, async (tx) => {
+          const current = await tx.xhsCreator.findUnique({
+            where: { id: creator.id },
+          });
+          if (
+            !current?.enabled ||
+            current.externalAuthorId !== creator.externalAuthorId
+          )
+            return reject('XHS_SUBSCRIPTION_CHANGED');
+          if (name && name.length <= 120 && name !== current.displayName) {
+            await tx.xhsCreator.update({
+              where: { id: creator.id },
+              data: { displayName: name },
+            });
+          }
+          if (avatar) {
+            await tx.$executeRaw`INSERT INTO xhs_metric_snapshots(owner_kind,owner_id,document) SELECT 'creator-avatar',id,${JSON.stringify({ avatarUrl: avatar })} FROM xhs_creators WHERE id=${creator.id} AND enabled=1 AND external_author_id=${creator.externalAuthorId} ON CONFLICT(owner_kind,owner_id) DO UPDATE SET document=excluded.document`;
+          }
+          await saveXhsMetrics(
+            tx,
+            'creator',
+            creator.id,
+            resolved.author.metrics,
+          );
+        });
+      }
+      t.profileChecked = true;
+    } catch (error) {
+      if (isGlobalXhsStopError(error, this.source) || !hasContext) throw error;
+      t.profileChecked = true;
+    }
+  }
   private async runTask(t: Task, directory?: string) {
     this.source?.resetTaskDiagnostic?.();
     if (!active(t)) {
@@ -2353,7 +2474,7 @@ export class XhsSubscriptionService implements OnModuleInit {
       const creator = await this.creator(t.creatorId);
       if (!active(t)) return;
       t.state = 'running';
-      t.message = '处理中';
+      t.message = t.metadataOnly ? '正在同步博主资料与笔记元数据' : '处理中';
       await this.persist(t);
       if (t.schedule?.phase === 'media') {
         await this.runScheduledMedia(t, creator);
@@ -2367,6 +2488,16 @@ export class XhsSubscriptionService implements OnModuleInit {
         t.historyExcludedIds = [
           ...new Set([...(t.historyExcludedIds ?? []), ...fullExclusions]),
         ];
+      if (
+        !fullHistoryContext.getStore() &&
+        !t.schedule &&
+        t.metadataOnly &&
+        t.kind === 'list' &&
+        t.collectionStage !== 'details'
+      ) {
+        await this.ensureMetadataProfile(t, creator);
+        if (!active(t)) return;
+      }
       if (
         !fullHistoryContext.getStore() &&
         !t.schedule &&
@@ -2503,11 +2634,11 @@ export class XhsSubscriptionService implements OnModuleInit {
               t.basicOnly &&
               t.reuseCompleteCache &&
               old.publishTime > 0 &&
-              old.contentHtml
+              (t.metadataOnly || old.contentHtml)
             ) {
               let reusable = false;
               try {
-                verifiedDownloadBody(old.contentHtml);
+                if (!t.metadataOnly) verifiedDownloadBody(old.contentHtml!);
                 if (old.kind !== 'video' && old.kind !== 'image-text')
                   throw Error('incomplete');
                 const snapshots = await this.db.$queryRaw<
@@ -2614,20 +2745,30 @@ export class XhsSubscriptionService implements OnModuleInit {
                     >
                   >;
                   try {
-                    projection = this.source!.basicDetailWithMedia
-                      ? await this.source!.basicDetailWithMedia(
-                          creator.externalAuthorId!,
-                          tuple[2],
-                          this.controllers.get(t.taskId)?.signal,
-                        )
-                      : {
-                          basic: await this.source!.basicDetail!(
-                            creator.externalAuthorId!,
-                            tuple[2],
-                            this.controllers.get(t.taskId)?.signal,
-                          ),
-                          media: null,
-                        };
+                    projection =
+                      t.metadataOnly && this.source!.basicDetail
+                        ? {
+                            basic: await this.source!.basicDetail(
+                              creator.externalAuthorId!,
+                              tuple[2],
+                              this.controllers.get(t.taskId)?.signal,
+                            ),
+                            media: null,
+                          }
+                        : this.source!.basicDetailWithMedia
+                          ? await this.source!.basicDetailWithMedia(
+                              creator.externalAuthorId!,
+                              tuple[2],
+                              this.controllers.get(t.taskId)?.signal,
+                            )
+                          : {
+                              basic: await this.source!.basicDetail!(
+                                creator.externalAuthorId!,
+                                tuple[2],
+                                this.controllers.get(t.taskId)?.signal,
+                              ),
+                              media: null,
+                            };
                   } catch (error) {
                     if (
                       !(error instanceof XhsSourceParseError) ||
@@ -2733,17 +2874,18 @@ export class XhsSubscriptionService implements OnModuleInit {
                     )
                       ? 'complete'
                       : 'missing';
-                  const html = note.text?.trim()
-                    ? verifiedDownloadBody(
-                        '<div id="js_content">' +
-                          note.text
-                            .split('\n')
-                            .map((p) => '<p>' + esc(p) + '</p>')
-                            .join('') +
-                          '</div>',
-                      )
-                    : undefined;
-                  if (!html) basicResult = 'missing';
+                  const html =
+                    !t.metadataOnly && note.text?.trim()
+                      ? verifiedDownloadBody(
+                          '<div id="js_content">' +
+                            note.text
+                              .split('\n')
+                              .map((p) => '<p>' + esc(p) + '</p>')
+                              .join('') +
+                            '</div>',
+                        )
+                      : undefined;
+                  if (!t.metadataOnly && !html) basicResult = 'missing';
                   let imageCheck:
                     | { count: number; otherwiseComplete: boolean }
                     | undefined;
@@ -2765,8 +2907,9 @@ export class XhsSubscriptionService implements OnModuleInit {
                       if (!current || !active(t))
                         return reject('XHS_TASK_CANCELLED');
                       let refreshedHtml: string | undefined;
-                      if (html && !current.contentHtml) refreshedHtml = html;
-                      else if (html && current.contentHtml) {
+                      if (!t.metadataOnly && html && !current.contentHtml)
+                        refreshedHtml = html;
+                      else if (!t.metadataOnly && html && current.contentHtml) {
                         try {
                           verifiedDownloadBody(current.contentHtml);
                           const oldBody = loadHtml(current.contentHtml);
@@ -2815,10 +2958,14 @@ export class XhsSubscriptionService implements OnModuleInit {
                       await saveXhsMetrics(tx, 'note', id, note.metrics);
                       await this.persistIn(tx, {
                         ...t,
-                        mediaManifests: {
-                          ...t.mediaManifests,
-                          [id]: mediaReceipt,
-                        },
+                        ...(t.metadataOnly
+                          ? {}
+                          : {
+                              mediaManifests: {
+                                ...t.mediaManifests,
+                                [id]: mediaReceipt,
+                              },
+                            }),
                         ...(imageCheck
                           ? {
                               basicImageChecks: {
@@ -2836,10 +2983,11 @@ export class XhsSubscriptionService implements OnModuleInit {
                       await this.source?.checkpointWholeSource?.(tx);
                     },
                   );
-                  t.mediaManifests = {
-                    ...t.mediaManifests,
-                    [id]: mediaReceipt,
-                  };
+                  if (!t.metadataOnly)
+                    t.mediaManifests = {
+                      ...t.mediaManifests,
+                      [id]: mediaReceipt,
+                    };
                   if (imageCheck)
                     t.basicImageChecks = {
                       ...t.basicImageChecks,
@@ -3276,6 +3424,7 @@ export class XhsSubscriptionService implements OnModuleInit {
         t.kind === 'list' &&
         t.collectDetails &&
         t.basicOnly &&
+        !t.metadataOnly &&
         !t.reuseCompleteCache
       )
         await this.runScheduledMedia(t, creator);
@@ -3288,6 +3437,7 @@ export class XhsSubscriptionService implements OnModuleInit {
         const basicIncomplete =
           !t.schedule &&
           t.basicOnly &&
+          !t.metadataOnly &&
           !t.reuseCompleteCache &&
           Object.values(t.basicResults ?? {}).some(
             (result) => result === 'missing',
@@ -3311,7 +3461,10 @@ export class XhsSubscriptionService implements OnModuleInit {
           t.state === 'completed' ? '处理完成' : '部分完成，请检查剩余项目。';
         if (t.code === 'XHS_SCHEDULE_HISTORY_REVIEW_REQUIRED')
           t.message = `历史待核对：${t.historyExcludedIds!.length} 篇，其余基础采集已完成。`;
-        if (t.basicOnly && t.state === 'completed')
+        if (t.metadataOnly && t.state === 'completed')
+          t.message =
+            '元数据同步完成（已更新发布时间与赞藏评数据，未自动下载正文与媒体）。';
+        else if (t.basicOnly && t.state === 'completed')
           t.message = '基础信息处理完成；缺失字段仍为未知，媒体待补。';
         if (t.kind === 'download' && (t.localFilesSaved || t.localFilesReused))
           t.message += ` 已写入 ${t.localFilesSaved ?? 0} 篇本地文件，复用 ${t.localFilesReused ?? 0} 篇已有本地文件；已有正文和手工修改保留。`;
@@ -3322,6 +3475,7 @@ export class XhsSubscriptionService implements OnModuleInit {
           t.kind === 'list' &&
           t.collectDetails &&
           t.basicOnly &&
+          !t.metadataOnly &&
           !t.reuseCompleteCache
         ) {
           // Persist an incomplete state before any filesystem save: a process
@@ -3710,19 +3864,36 @@ export class XhsSubscriptionService implements OnModuleInit {
                   return reject('XHS_NOTE_OWNER_CONFLICT');
                 if (old) {
                   skipped++;
-                  continue;
+                } else {
+                  await tx.xhsNote.create({
+                    data: {
+                      id,
+                      creatorId: creator.id,
+                      title: n.title,
+                      publishTime: n.publishedAt,
+                      kind: n.kind,
+                      status: n.kind === 'video' ? 'video-skipped' : 'listed',
+                    },
+                  });
+                  added++;
                 }
-                await tx.xhsNote.create({
-                  data: {
-                    id,
-                    creatorId: creator.id,
-                    title: n.title,
-                    publishTime: n.publishedAt,
-                    kind: n.kind,
-                    status: n.kind === 'video' ? 'video-skipped' : 'listed',
-                  },
-                });
-                added++;
+                if (
+                  typeof n.likedCount === 'number' &&
+                  Number.isSafeInteger(n.likedCount) &&
+                  n.likedCount >= 0
+                ) {
+                  await saveXhsMetrics(tx, 'note', id, {
+                    values: {
+                      likes: n.likedCount,
+                      collects: null,
+                      shares: null,
+                      comments: null,
+                    },
+                    collectedAt: Date.now(),
+                    contract: XHS_ENGAGEMENT_CONTRACT,
+                    evidence: 'source-only',
+                  });
+                }
               }
               if (page.nextCursor !== null && !pageIds.size)
                 throw new XhsSubscriptionError('XHS_LIST_NO_PROGRESS');
