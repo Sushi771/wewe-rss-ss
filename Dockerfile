@@ -17,10 +17,7 @@ RUN pnpm deploy --filter=server --prod /app-sqlite
 
 RUN cd /app && pnpm exec prisma generate
 
-RUN cd /app-sqlite && \
-    rm -rf ./prisma && \
-    mv prisma-sqlite prisma && \
-    pnpm exec prisma generate
+RUN cd /app-sqlite && pnpm exec prisma generate
 
 FROM base AS app-sqlite
 RUN apk add --no-cache python3

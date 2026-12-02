@@ -15,7 +15,10 @@ import {
 import {
   ArticleVerification,
   articleVerificationLocation,
-} from '../../../packages/shared/src/article-verification';
+} from '@wewe-rss/shared';
+
+export const WECHAT_VERIFICATION_PAGE_SELECTOR =
+  '#js_verify, #verify, .weui_msg, iframe[src*="captcha."], form[action*="/mp/verify"], form[action*="login"], input[type="password"]';
 
 type RedirectKind = 'verification' | 'login' | 'article' | 'other' | 'missing';
 export type PublicRedirectDiagnostic = {
@@ -513,11 +516,7 @@ export async function buildArticleDownload(
       );
     const html = response.bytes.toString('utf8');
     const page = load(html);
-    if (
-      page(
-        '#js_verify, #verify, .weui_msg, iframe[src*="captcha."], form[action*="/mp/verify"], form[action*="login"], input[type="password"]',
-      ).length
-    )
+    if (page(WECHAT_VERIFICATION_PAGE_SELECTOR).length)
       throw new ArticleDownloadError(
         '原文页面要求登录或验证，请先在微信官方页面处理；未生成下载文件。',
         422,

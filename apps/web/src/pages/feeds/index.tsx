@@ -73,6 +73,15 @@ const Feeds = () => {
     clearBrowseState,
     browseGeneration,
   } = useFeedBrowseState(id);
+  const [debouncedSearch, setDebouncedSearch] = useState(search);
+  useEffect(() => {
+    if (!search) {
+      setDebouncedSearch('');
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedSearch(search), 250);
+    return () => window.clearTimeout(timer);
+  }, [search]);
   useEffect(() => {
     if (
       folders.data &&
@@ -164,6 +173,7 @@ const Feeds = () => {
   const activeWechatRefresh = trpc.feed.managedWechatRefresh.useMutation({
     retry: false,
   });
+  const activeWechatRefreshRef = useRef(false);
   // History is a baseline, not a new update. Only a batch observed running on
   // this page may trigger its final cache reread, and claim that transition
   // before awaiting so concurrent query callbacks cannot repeat it.
@@ -229,7 +239,8 @@ const Feeds = () => {
   const { data: inProgressHistoryMp, refetch: refetchInProgressHistoryMp } =
     trpc.feed.getInProgressHistoryMp.useQuery(undefined, {
       refetchOnWindowFocus: false,
-      refetchInterval: (data) => (data ? 10 * 1e3 : false),
+      refetchInterval: (data, query) =>
+        query.state.status === 'error' ? false : data?.id ? 10 * 1e3 : false,
       refetchOnMount: true,
       refetchOnReconnect: false,
     });
@@ -1374,8 +1385,11 @@ const Feeds = () => {
                       <Button
                         size="sm"
                         className="mac-btn-outline"
-                        isLoading={activeWechatRefresh.isPending}
+                        isLoading={activeWechatRefresh.isLoading}
+                        isDisabled={activeWechatRefresh.isLoading}
                         onPress={async () => {
+                          if (activeWechatRefreshRef.current) return;
+                          activeWechatRefreshRef.current = true;
                           try {
                             const { state } =
                               await activeWechatRefresh.mutateAsync({
@@ -1403,6 +1417,8 @@ const Feeds = () => {
                             );
                           } catch {
                             toast.error('主动检查暂不可用，请查看状态。');
+                          } finally {
+                            activeWechatRefreshRef.current = false;
                           }
                         }}
                       >
@@ -1917,15 +1933,7 @@ const Feeds = () => {
 
           <div className="feed-article-scroll flex-1 overflow-hidden">
             <ArticleList
-              key={JSON.stringify([
-                id,
-                search,
-                folderFilter,
-                articleDateFilter,
-                articleDirection,
-                articleSort,
-                browseGeneration,
-              ])}
+              key={`${id || 'all'}:${browseGeneration}`}
               articleFilter={{ ...articleDateFilter, group: folderFilter }}
               filterInvalid={Boolean(dateError)}
               sort={articleSort}
@@ -1938,7 +1946,7 @@ const Feeds = () => {
                   feed.collectionRoute.channel,
                 ]),
               )}
-              search={search}
+              search={debouncedSearch}
               selectedIds={articleSelectedIds}
               isSelectionDisabled={isBatchExporting}
               onSelectionChange={setArticleSelectedIds}

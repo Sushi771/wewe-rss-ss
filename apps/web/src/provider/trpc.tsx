@@ -105,8 +105,30 @@ export const TrpcProvider: React.FC<{ children: React.ReactNode }> = ({
   useEffect(() => installReadingCacheBudget(queryClient), [queryClient]);
 
   const [trpcClient] = useState(() => {
-    const transport = {
+    const createTimeoutFetch =
+      (timeoutMs: number) =>
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const controller = new AbortController();
+        const upstream = init?.signal;
+        if (upstream?.aborted) {
+          controller.abort(upstream.reason);
+        } else if (upstream) {
+          upstream.addEventListener(
+            'abort',
+            () => controller.abort(upstream.reason),
+            { once: true },
+          );
+        }
+        const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          return await fetch(input, { ...init, signal: controller.signal });
+        } finally {
+          window.clearTimeout(timer);
+        }
+      };
+    const buildTransport = (timeoutMs: number) => ({
       url: serverOriginUrl + '/trpc',
+      fetch: createTimeoutFetch(timeoutMs),
       async headers() {
         if (privateOnlineMode) return {};
         const token = getAuthCode();
@@ -116,7 +138,27 @@ export const TrpcProvider: React.FC<{ children: React.ReactNode }> = ({
         }
         return { Authorization: `${token}` };
       },
-    };
+    });
+    const transport = buildTransport(30_000);
+    const longTransport = buildTransport(180_000);
+    const isLongOperation = (path: string) =>
+      [
+        'feed.refreshArticles',
+        'feed.getHistoryArticles',
+        'feed.add',
+        'article.saveToObsidianBatch',
+        'article.exportMarkdown',
+        'article.prepareSearch',
+        'xiaohongshu.export',
+        'xiaohongshu.exportCachedLocal',
+        'xiaohongshu.resolveSubscription',
+        'xiaohongshu.recoverSingleNote',
+        'xiaohongshu.startSubscriptionBatch',
+        'xiaohongshu.resumeSubscriptionBatch',
+        'xiaohongshu.advanceRefreshBatch',
+        'collection.importDirectory',
+        'collection.exportDirectory',
+      ].includes(path) || path.startsWith('collection.');
     return trpc.createClient({
       links: [
         loggerLink({
@@ -145,31 +187,43 @@ export const TrpcProvider: React.FC<{ children: React.ReactNode }> = ({
             ].includes(operation.path),
         }),
         splitLink({
-          // Each reading response must be independent of slower background
-          // tasks in the same batch. Auth, cache and cancellation stay shared.
-          condition: (operation) =>
-            [
-              'article.list',
-              'article.summary',
-              'article.byId',
-              'xiaohongshu.list',
-              'xiaohongshu.notes',
-              'xiaohongshu.groups',
-              'xiaohongshu.engagement',
-              'xiaohongshu.task',
-              'xiaohongshu.recentTasks',
-              'xiaohongshu.capability',
-              'xiaohongshu.prepareOriginalLink',
-              'xiaohongshu.resolveSubscription',
-              'xiaohongshu.recoverSingleNote',
-              'xiaohongshu.startSubscriptionBatch',
-              'xiaohongshu.resumeSubscriptionBatch',
-              'xiaohongshu.subscriptionBatch',
-              'xiaohongshu.cancelSubscriptionBatch',
-              'xiaohongshu.connectSession',
-            ].includes(operation.path),
-          true: httpLink(transport),
-          false: httpBatchLink(transport),
+          // Isolate long-running sync/export mutations on a dedicated long-timeout httpLink
+          // and route reads/polling/mutations independently to prevent httpBatchLink head-of-line blocking.
+          condition: (operation) => isLongOperation(operation.path),
+          true: httpLink(longTransport),
+          false: splitLink({
+            condition: (operation) =>
+              operation.type === 'mutation' ||
+              [
+                'article.list',
+                'article.summary',
+                'article.byId',
+                'article.searchStatus',
+                'feed.list',
+                'feed.cacheRevision',
+                'feed.cacheSyncStatus',
+                'feed.getInProgressHistoryMp',
+                'feed.isRefreshAllMpArticlesRunning',
+                'feed.wechat2RssSubscriptionBatches',
+                'xiaohongshu.list',
+                'xiaohongshu.notes',
+                'xiaohongshu.groups',
+                'xiaohongshu.engagement',
+                'xiaohongshu.task',
+                'xiaohongshu.recentTasks',
+                'xiaohongshu.capability',
+                'xiaohongshu.prepareOriginalLink',
+                'xiaohongshu.resolveSubscription',
+                'xiaohongshu.recoverSingleNote',
+                'xiaohongshu.startSubscriptionBatch',
+                'xiaohongshu.resumeSubscriptionBatch',
+                'xiaohongshu.subscriptionBatch',
+                'xiaohongshu.cancelSubscriptionBatch',
+                'xiaohongshu.connectSession',
+              ].includes(operation.path),
+            true: httpLink(transport),
+            false: httpBatchLink(transport),
+          }),
         }),
       ],
     });

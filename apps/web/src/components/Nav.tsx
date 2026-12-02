@@ -10,6 +10,8 @@ import {
 } from '@nextui-org/react';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { UserIcon } from './UserIcon';
+import { useState } from 'react';
+import { toast } from 'sonner';
 import { useLocation, Link as RouterLink } from 'react-router-dom';
 import { appVersion, privateOnlineMode, serverOriginUrl } from '@web/utils/env';
 
@@ -30,6 +32,7 @@ const navbarItemLink = [
 
 const Nav = () => {
   const { pathname } = useLocation();
+  const [loggingOut, setLoggingOut] = useState(false);
 
   return (
     <div>
@@ -112,12 +115,29 @@ const Nav = () => {
               <Button
                 size="sm"
                 variant="light"
+                isLoading={loggingOut}
+                isDisabled={loggingOut}
                 onPress={async () => {
-                  await fetch(`${serverOriginUrl}/auth/logout`, {
-                    method: 'POST',
-                    credentials: 'same-origin',
-                  });
-                  window.location.assign('/dash/login');
+                  if (loggingOut) return;
+                  setLoggingOut(true);
+                  try {
+                    const response = await fetch(
+                      `${serverOriginUrl}/auth/logout`,
+                      {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                      },
+                    );
+                    if (!response.ok) {
+                      toast.error('退出登录失败，请重试');
+                      return;
+                    }
+                    window.location.assign('/dash/login');
+                  } catch {
+                    toast.error('退出登录请求失败，请检查网络连接');
+                  } finally {
+                    setLoggingOut(false);
+                  }
                 }}
               >
                 退出登录

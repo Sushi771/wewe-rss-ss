@@ -8,6 +8,7 @@ import {
   ImageType,
   MAX_IMAGE_BYTES,
 } from './image-fetch';
+import { findServerRoot, resolveSqliteDatabasePath } from './sqlite-path';
 
 export type MediaPlatform = 'wechat' | 'xhs';
 
@@ -31,21 +32,6 @@ const EXT_TO_MIME: Record<string, ImageType> = {
   webp: 'image/webp',
 };
 
-function findServerRoot(): string {
-  for (const candidate of [
-    process.cwd(),
-    path.resolve(process.cwd(), 'apps', 'server'),
-    path.resolve(__dirname, '..'),
-    path.resolve(__dirname, '..', '..'),
-    path.resolve(__dirname, '..', '..', '..', '..'),
-  ]) {
-    if (fs.existsSync(path.join(candidate, 'prisma', 'schema.prisma'))) {
-      return candidate;
-    }
-  }
-  return process.cwd();
-}
-
 /**
  * Resolve the local media root directory (`apps/server/data/media`).
  * Follows DATABASE_URL when configured as a SQLite file so media lives
@@ -56,19 +42,11 @@ export function resolveMediaRoot(): string {
   if (configured) return path.resolve(configured);
 
   const serverRoot = findServerRoot();
-  const databaseUrl = process.env.DATABASE_URL || '';
-  if (databaseUrl.startsWith('file:')) {
-    try {
-      const raw = decodeURIComponent(databaseUrl.slice(5).split('?')[0]);
-      if (raw && !raw.includes('\0')) {
-        const dbPath = path.isAbsolute(raw)
-          ? raw
-          : path.resolve(serverRoot, 'prisma', raw);
-        return path.join(path.dirname(dbPath), 'media');
-      }
-    } catch {
-      // Fall through to default server data directory.
-    }
+  const dbPath = resolveSqliteDatabasePath(process.env.DATABASE_URL || '', {
+    serverRoot,
+  });
+  if (dbPath) {
+    return path.join(path.dirname(dbPath), 'media');
   }
   return path.join(serverRoot, 'data', 'media');
 }

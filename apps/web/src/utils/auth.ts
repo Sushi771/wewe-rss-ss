@@ -1,19 +1,19 @@
-let token: string | null = null;
-
-export const getAuthCode = () => {
-  if (token !== null) {
-    return token;
+export const getAuthCode = (): string | null => {
+  try {
+    return window.localStorage.getItem('authCode');
+  } catch {
+    return null;
   }
-
-  token = window.localStorage.getItem('authCode');
-  return token;
 };
 
 export const setAuthCode = (authCode: string | null) => {
-  token = authCode;
-  if (!authCode) {
-    window.localStorage.removeItem('authCode');
-    return;
+  try {
+    if (!authCode) {
+      window.localStorage.removeItem('authCode');
+      return;
+    }
+    window.localStorage.setItem('authCode', authCode);
+  } catch {
+    // Ignore storage write errors in restricted browsing contexts.
   }
-  window.localStorage.setItem('authCode', authCode);
 };

@@ -1,8 +1,3 @@
-beforeAll(
-  // eslint-disable-next-line @typescript-eslint/no-var-requires -- CommonJS fixture exports register the existing beforeAll without changing Jest setup order.
-  require('../../../../scripts/local-release/writer-self.fixture.test.cjs')
-    .prepareWriterSelf,
-);
 import { splitSqliteStatements } from '../../../../scripts/sqlite-statements.cjs';
 import { Test, TestingModule } from '@nestjs/testing';
 import { FeedsService } from './feeds.service';
@@ -289,7 +284,6 @@ describe('startup and RSS summary with the shared SQLite connection', () => {
         platform: { url: '' },
         feed: { updateDelayTime: 0 },
       }),
-      {} as any,
       new CollectionService(prisma),
     );
     const page: ProviderPage = {

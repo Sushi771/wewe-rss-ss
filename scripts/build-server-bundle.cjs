@@ -76,7 +76,6 @@ function main() {
       '@nestjs/websockets',
       '@nestjs/websockets/*',
       'cache-manager',
-      'class-transformer/storage',
     ],
     logLevel: 'warning',
   });

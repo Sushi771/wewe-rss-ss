@@ -20,7 +20,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Request as Req, Response as Res } from 'express';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { ArticleDownloadError, downloadArticleUrl } from './article-download';
 import {
@@ -49,7 +49,8 @@ import {
 import {
   ARTICLE_VERIFICATION_TTL_MS,
   articleVerificationLocation,
-} from '../../../packages/shared/src/article-verification';
+} from '@wewe-rss/shared';
+import { resolveSqliteDatabasePath } from './collection/sqlite-path';
 
 @Controller('download')
 export class ArticleDownloadController implements OnModuleDestroy {
@@ -119,11 +120,8 @@ export class ArticleDownloadController implements OnModuleDestroy {
     if (subscriptionQueue) {
       this.singleTasks = new Wechat2RssSingleTasks(
         () => {
-          const raw = process.env.DATABASE_URL || '';
-          const database = raw.startsWith('file:')
-            ? decodeURIComponent(raw.slice(5).split('?')[0])
-            : '';
-          if (!isAbsolute(database))
+          const database = resolveSqliteDatabasePath();
+          if (!database)
             throw new ArticleDownloadError('需要本机 SQLite 部署。', 409);
           return database;
         },
@@ -207,11 +205,8 @@ export class ArticleDownloadController implements OnModuleDestroy {
   private localStore(target: 'wechat' | 'xiaohongshu' = 'wechat') {
     if (target === 'xiaohongshu') {
       if (!this.xhsStore) {
-        const raw = process.env.DATABASE_URL || '';
-        const database = raw.startsWith('file:')
-          ? decodeURIComponent(raw.slice(5).split('?')[0])
-          : '';
-        if (!isAbsolute(database))
+        const database = resolveSqliteDatabasePath();
+        if (!database)
           throw new ArticleDownloadError('需要本地数据库配置。', 409);
         this.xhsStore = new LocalArticleStore(
           join(dirname(database), '.xiaohongshu-download-settings.json'),
@@ -222,11 +217,8 @@ export class ArticleDownloadController implements OnModuleDestroy {
       return this.xhsStore;
     }
     if (!this.store) {
-      const raw = process.env.DATABASE_URL || '';
-      const database = raw.startsWith('file:')
-        ? decodeURIComponent(raw.slice(5).split('?')[0])
-        : '';
-      if (!isAbsolute(database))
+      const database = resolveSqliteDatabasePath();
+      if (!database)
         throw new ArticleDownloadError('此功能需要本机 SQLite 桌面部署。', 409);
       this.store = new LocalArticleStore(
         join(dirname(database), '.article-download-settings.json'),

@@ -31,6 +31,7 @@ import {
 import { readLocalWechat2RssCache } from '../collection/local-cache-reader';
 import { cacheFailureReason } from '../collection/cache-failure';
 import { wechat2RssProvider } from '../collection/provider-registry';
+import { resolveSqliteDatabasePath } from '../collection/sqlite-path';
 import {
   Wechat2RssProvider,
   Wechat2RssSourceStoppedError,
@@ -905,9 +906,9 @@ export class TrpcService {
   ) {
     this.subscriptionTasks = new Wechat2RssSubscriptionTasks(
       () => {
-        const raw = process.env.DATABASE_URL || '';
-        if (!raw.startsWith('file:')) throw new Error('SQLITE_REQUIRED');
-        return decodeURIComponent(raw.slice(5).split('?')[0]);
+        const database = resolveSqliteDatabasePath();
+        if (!database) throw new Error('SQLITE_REQUIRED');
+        return database;
       },
       () =>
         `${process.env.WECHAT2RSS_BASE_URL}\0${process.env.WECHAT2RSS_TOKEN}`,
@@ -917,9 +918,9 @@ export class TrpcService {
     );
     this.subscriptionBatches = new Wechat2RssSubscriptionBatches(
       () => {
-        const raw = process.env.DATABASE_URL || '';
-        if (!raw.startsWith('file:')) throw new Error('SQLITE_REQUIRED');
-        return decodeURIComponent(raw.slice(5).split('?')[0]);
+        const database = resolveSqliteDatabasePath();
+        if (!database) throw new Error('SQLITE_REQUIRED');
+        return database;
       },
       () =>
         `${process.env.WECHAT2RSS_BASE_URL}\0${process.env.WECHAT2RSS_TOKEN}`,

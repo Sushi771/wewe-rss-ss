@@ -1,9 +1,4 @@
 import { withFixtureMigrationConnection } from '../../test/fixture-migration-connection';
-beforeAll(
-  // eslint-disable-next-line @typescript-eslint/no-var-requires -- CommonJS fixture exports register the existing beforeAll without changing Jest setup order.
-  require('../../../../scripts/local-release/writer-self.fixture.test.cjs')
-    .prepareWriterSelf,
-);
 import { splitSqliteStatements } from '../../../../scripts/sqlite-statements.cjs';
 import { spawnSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
@@ -47,7 +42,7 @@ describe('protected existing deletion routes through actual router and SQLite mi
       platform: { url: '' },
       feed: { updateDelayTime: 0 },
     });
-    const service = new TrpcService(prisma, config, {} as any, {} as any);
+    const service = new TrpcService(prisma, config, {} as any);
     return new TrpcRouter(
       service,
       prisma,

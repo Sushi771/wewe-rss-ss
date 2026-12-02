@@ -69,15 +69,21 @@ const ArticleList: FC<ArticleListProps> = ({
 
   const mpId = id || '';
   const queryUtils = trpc.useUtils();
+  const [preparingSearch, setPreparingSearch] = useState(false);
+  const [searchPaused, setSearchPaused] = useState(false);
   const searchStatus = trpc.article.searchStatus.useQuery(undefined, {
     enabled: Boolean(search.trim()),
     retry: false,
-    refetchInterval: search.trim() ? 5000 : false,
+    refetchInterval: (data, query) =>
+      !search.trim() ||
+      searchPaused ||
+      query.state.status === 'error' ||
+      data?.pending === 0
+        ? false
+        : 5000,
   });
   const { mutateAsync: prepareSearchBatch } =
     trpc.article.prepareSearch.useMutation();
-  const [preparingSearch, setPreparingSearch] = useState(false);
-  const [searchPaused, setSearchPaused] = useState(false);
   const searchActive = useRef(false);
   useEffect(
     () => () => {
@@ -101,10 +107,11 @@ const ArticleList: FC<ArticleListProps> = ({
         queryUtils.article.summary.invalidate(),
       ]);
     } catch (error) {
+      setSearchPaused(true);
       toast.error(
         error instanceof Error
           ? error.message
-          : '正文搜索整理失败，可以稍后继续',
+          : '正文搜索整理失败，已暂停自动重试，可手动继续',
       );
     } finally {
       searchActive.current = false;

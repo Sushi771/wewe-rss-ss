@@ -512,9 +512,17 @@ export default function Xiaohongshu() {
       current = false;
     };
   }, []);
-  const current = creators.data?.items.find(
-    (creator) => creator.id === creatorId,
+  const knownCreatorsRef = useRef(
+    new Map<string, NonNullable<typeof creators.data>['items'][number]>(),
   );
+  if (creators.data?.items) {
+    for (const item of creators.data.items) {
+      knownCreatorsRef.current.set(item.id, item);
+    }
+  }
+  const current =
+    creators.data?.items.find((creator) => creator.id === creatorId) ||
+    (creatorId ? knownCreatorsRef.current.get(creatorId) : undefined);
   const visibleCreators =
     creators.data?.items.filter(
       (creator) =>

@@ -7,6 +7,7 @@ import {
   ArticleDownloadError,
   downloadArticleUrl,
   inertDownloadBody,
+  WECHAT_VERIFICATION_PAGE_SELECTOR,
 } from './article-download';
 import { buildArticleMarkdown } from './article-export';
 import { canonicalArticleUrl } from './collection/collection-format';
@@ -32,12 +33,7 @@ export function verifiedDownloadBody(
   if (typeof html !== 'string' || Buffer.byteLength(html) > 35_000_000)
     throw unavailable();
   const $ = load(html);
-  if (
-    $(
-      '#js_verify, #verify, .weui_msg, iframe[src*="captcha."], form[action*="/mp/verify"], form[action*="login"], input[type="password"]',
-    ).length
-  )
-    throw unavailable();
+  if ($(WECHAT_VERIFICATION_PAGE_SELECTOR).length) throw unavailable();
   const body = $('#js_content, .rich_media_content').first();
   const images = body.find('img').toArray();
   if (

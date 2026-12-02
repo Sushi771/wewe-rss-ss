@@ -20,7 +20,7 @@ import { feedMimeTypeMap, feedTypes } from '@server/constants';
 import { ConfigService } from '@nestjs/config';
 import { Article, Feed as FeedInfo } from '@prisma/client';
 import { ConfigurationType } from '@server/configuration';
-import { Feed, Item } from 'feed';
+import { Feed } from 'feed';
 import got, { Got } from 'got';
 import { load } from 'cheerio';
 import { LRUCache } from 'lru-cache';
@@ -33,6 +33,7 @@ import {
 } from './active-refresh-schedule';
 import { dailyWechat2RssCatchup } from './daily-cache-catchup';
 import { databaseWritesAllowed, waitForStartupAudit } from '../startup-audit';
+import { resolveSqliteDatabasePath } from '../collection/sqlite-path';
 
 console.log('CRON_EXPRESSION: ', process.env.CRON_EXPRESSION);
 
@@ -151,9 +152,9 @@ export class FeedsService implements OnApplicationBootstrap, OnModuleDestroy {
       return;
     this.activeRefreshScheduler ??= new ActiveRefreshScheduler(
       () => {
-        const raw = process.env.DATABASE_URL || '';
-        if (!raw.startsWith('file:')) throw new Error('SQLITE_REQUIRED');
-        return decodeURIComponent(raw.slice(5).split('?')[0]);
+        const database = resolveSqliteDatabasePath();
+        if (!database) throw new Error('SQLITE_REQUIRED');
+        return database;
       },
       (key, due) =>
         managedWechatActiveRefresh()
@@ -312,10 +313,40 @@ export class FeedsService implements OnApplicationBootstrap, OnModuleDestroy {
     }
   }
 
+  private readonly feedUpdateTriggers = new Map<string, number>();
+
+  private triggerUpdateFeedIfAllowed(id: string) {
+    const now = Date.now();
+    const last = this.feedUpdateTriggers.get(id) ?? 0;
+    if (now - last < 60_000) return;
+    this.feedUpdateTriggers.set(id, now);
+    void this.updateFeed(id).catch((err) => {
+      this.logger.error(`triggerUpdateFeed(${id}) error`, err);
+    });
+  }
+
   async cleanHtml(source: string) {
     const $ = load(source, { decodeEntities: false });
+    const root = $('.rich_media_content');
+    root.find('script, iframe, object, embed, form, base, meta, link').remove();
+    root.find('*').each((_, el) => {
+      const attribs = (el as { attribs?: Record<string, string> }).attribs;
+      if (!attribs) return;
+      for (const name of Object.keys(attribs)) {
+        const lower = name.toLowerCase();
+        const value = (attribs[name] || '').trim();
+        if (lower.startsWith('on')) {
+          $(el).removeAttr(name);
+        } else if (
+          (lower === 'href' || lower === 'src' || lower === 'xlink:href') &&
+          /^(?:javascript|vbscript|data:text\/html):/i.test(value)
+        ) {
+          $(el).removeAttr(name);
+        }
+      }
+    });
 
-    const dirtyHtml = $.html($('.rich_media_content'));
+    const dirtyHtml = $.html(root);
 
     const html = dirtyHtml
       .replace(/data-src=/g, 'src=')
@@ -336,7 +367,27 @@ export class FeedsService implements OnApplicationBootstrap, OnModuleDestroy {
   }
 
   async getHtmlByUrl(url: string) {
-    const html = await this.request(url, { responseType: 'text' }).text();
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new HttpException('非法的文章链接', HttpStatus.BAD_REQUEST);
+    }
+    if (
+      parsed.protocol !== 'https:' ||
+      parsed.hostname !== 'mp.weixin.qq.com' ||
+      parsed.port ||
+      parsed.username ||
+      parsed.password
+    ) {
+      throw new HttpException(
+        '仅允许抓取微信公众号官方文章页面',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    const html = await this.request(parsed.toString(), {
+      responseType: 'text',
+    }).text();
     if (
       this.configService.get<ConfigurationType['feed']>('feed')!.enableCleanHtml
     ) {
@@ -462,6 +513,7 @@ export class FeedsService implements OnApplicationBootstrap, OnModuleDestroy {
     mode,
     title_include,
     title_exclude,
+    update = false,
   }: {
     id?: string;
     type: string;
@@ -470,10 +522,13 @@ export class FeedsService implements OnApplicationBootstrap, OnModuleDestroy {
     mode?: string;
     title_include?: string;
     title_exclude?: string;
+    update?: boolean;
   }) {
     if (!feedTypes.includes(type as any)) {
       type = 'atom';
     }
+    const safeLimit = Math.min(Math.max(1, Number(limit) || 10), 100);
+    const safePage = Math.max(1, Number(page) || 1);
 
     const configuredMode =
       this.configService.get<ConfigurationType['feed']>('feed')!.mode;
@@ -482,6 +537,26 @@ export class FeedsService implements OnApplicationBootstrap, OnModuleDestroy {
         ? mode === 'fulltext'
         : configuredMode === 'fulltext';
     const select = fulltext ? undefined : summaryArticleSelect;
+
+    const includes = (title_include || '')
+      .split('|')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const excludes = (title_exclude || '')
+      .split('|')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const titleWhere: Record<string, any> = {};
+    if (includes.length) {
+      titleWhere.OR = includes.map((keyword) => ({
+        title: { contains: keyword },
+      }));
+    }
+    if (excludes.length) {
+      titleWhere.NOT = excludes.map((keyword) => ({
+        title: { contains: keyword },
+      }));
+    }
 
     let articles: RssArticle[];
     let feedInfo: FeedInfo;
@@ -493,20 +568,24 @@ export class FeedsService implements OnApplicationBootstrap, OnModuleDestroy {
       if (!feedInfo) {
         throw new HttpException('不存在该feed！', HttpStatus.BAD_REQUEST);
       }
+      if (update) {
+        this.triggerUpdateFeedIfAllowed(id);
+      }
 
       articles = await this.prismaService.article.findMany({
         select,
-        where: { mpId: id },
+        where: { mpId: id, ...titleWhere },
         orderBy: { publishTime: 'desc' },
-        take: limit,
-        skip: (page - 1) * limit,
+        take: safeLimit,
+        skip: (safePage - 1) * safeLimit,
       });
     } else {
       articles = await this.prismaService.article.findMany({
         select,
+        ...(Object.keys(titleWhere).length ? { where: titleWhere } : {}),
         orderBy: { publishTime: 'desc' },
-        take: limit,
-        skip: (page - 1) * limit,
+        take: safeLimit,
+        skip: (safePage - 1) * safeLimit,
       });
 
       const { originUrl } =
@@ -536,19 +615,6 @@ export class FeedsService implements OnApplicationBootstrap, OnModuleDestroy {
 
     this.logger.log('handleGenerateFeed articles: ' + articles.length);
     const feed = await this.renderFeed({ feedInfo, articles, type, mode });
-
-    if (title_include) {
-      const includes = title_include.split('|');
-      feed.items = feed.items.filter((i: Item) =>
-        includes.some((k) => i.title.includes(k)),
-      );
-    }
-    if (title_exclude) {
-      const excludes = title_exclude.split('|');
-      feed.items = feed.items.filter(
-        (i: Item) => !excludes.some((k) => i.title.includes(k)),
-      );
-    }
 
     switch (type) {
       case 'rss':

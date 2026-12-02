@@ -38,11 +38,13 @@ export class FeedsController {
   ) {
     const path = req.path;
     const type = path.split('.').pop() || '';
+    const safeLimit = Math.min(Math.max(1, limit), 100);
+    const safePage = Math.max(1, page);
 
     const { content, mimeType } = await this.feedsService.handleGenerateFeed({
       type,
-      limit,
-      page,
+      limit: safeLimit,
+      page: safePage,
       mode,
       title_include,
       title_exclude,
@@ -61,23 +63,23 @@ export class FeedsController {
     @Query('mode') mode: string,
     @Query('title_include') title_include: string,
     @Query('title_exclude') title_exclude: string,
-    @Query('update') update: boolean = false,
+    @Query('update') rawUpdate?: string,
   ) {
     const [id, type] = feed.split('.');
     this.logger.log('getFeed: ', id);
-
-    if (update) {
-      this.feedsService.updateFeed(id);
-    }
+    const safeLimit = Math.min(Math.max(1, limit), 100);
+    const safePage = Math.max(1, page);
+    const shouldUpdate = rawUpdate === 'true' || rawUpdate === '1';
 
     const { content, mimeType } = await this.feedsService.handleGenerateFeed({
       id,
       type,
-      limit,
-      page,
+      limit: safeLimit,
+      page: safePage,
       mode,
       title_include,
       title_exclude,
+      update: shouldUpdate,
     });
 
     res.setHeader('Content-Type', mimeType);
