@@ -3,7 +3,6 @@ import { bindXhsSourceTotalBudget } from '../collection/xhs-source-request-polic
 import { XhsSourceRiskStore } from '../collection/xhs-source-risk-store';
 import { XhsLimitedRecoveryStore } from '../collection/xhs-limited-recovery-store';
 import { XhsBatchSubscriptionService } from '../collection/xhs-batch-subscription.service';
-import { XhsWholeCreatorService } from '../collection/xhs-whole-creator.service';
 import { Module } from '@nestjs/common';
 import { TrpcService } from '@server/trpc/trpc.service';
 import { TrpcRouter } from '@server/trpc/trpc.router';
@@ -33,7 +32,6 @@ import {
     XhsScheduledService,
     XhsBatchSubscriptionService,
     XhsEngagementService,
-    XhsWholeCreatorService,
     {
       provide: XhsSubscriptionRuntime,
       inject: [PrismaService],

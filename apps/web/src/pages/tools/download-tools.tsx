@@ -44,7 +44,7 @@ export default function DownloadTools() {
             <Card shadow="none" className="border-divider border">
               <CardBody className="p-4 sm:p-6">
                 <section aria-label="公众号下载">
-                  <ArticleDownload />
+                  <ArticleDownload isActive={platform === 'wechat'} />
                 </section>
               </CardBody>
             </Card>

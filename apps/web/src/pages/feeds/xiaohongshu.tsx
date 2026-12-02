@@ -65,8 +65,6 @@ import {
 } from '@wewe-rss/shared';
 import ManagementFolders from '@web/components/ManagementFolders';
 import { trpc } from '@web/utils/trpc';
-import { getAuthCode } from '@web/utils/auth';
-import { serverOriginUrl } from '@web/utils/env';
 import {
   exportArchiveGroups,
   toggleLoadedSelection,
@@ -90,6 +88,7 @@ import type {
   RecentTasksClient,
 } from '@web/utils/xiaohongshu-subscription';
 import { failureMessage } from '@web/utils/operation-message';
+import { localDownloadJson } from '@web/utils/local-download-api';
 import {
   advancePersistentBatch,
   createPersistentBatch,
@@ -113,37 +112,17 @@ type CreatorTaskEntry = {
   targetDirectory?: string;
   cancelling?: boolean;
 };
-const localApi = async <T,>(
+const localApi = <T,>(
   endpoint: string,
   payload?: object,
   signal?: AbortSignal,
-): Promise<T> => {
-  const auth = getAuthCode();
-  const response = await fetch(
-    `${serverOriginUrl || ''}/download/article${endpoint}${endpoint === '/settings' || endpoint === '/directory' || endpoint === '/directory-confirm' ? '?target=xiaohongshu' : ''}`,
-    {
-      method: payload ? 'POST' : 'GET',
-      signal,
-      credentials: 'include',
-      headers: {
-        ...(auth ? { authorization: auth } : {}),
-        ...(payload ? { 'Content-Type': 'application/json' } : {}),
-      },
-      ...(payload ? { body: JSON.stringify(payload) } : {}),
-    },
-  );
-  const result: unknown = await response.json();
-  if (!response.ok)
-    throw new Error(
-      typeof result === 'object' &&
-        result !== null &&
-        'message' in result &&
-        typeof result.message === 'string'
-        ? result.message
-        : '本机操作未完成，请核对本地保存服务与目录。',
-    );
-  return result as T;
-};
+): Promise<T> =>
+  localDownloadJson<T>(endpoint, {
+    body: payload,
+    signal,
+    target: 'xiaohongshu',
+    fallbackErrorMessage: '本机操作未完成，请核对本地保存服务与目录。',
+  });
 
 /** Production page reads authenticated archives; incomplete videos stay unavailable. */
 export default function Xiaohongshu() {
@@ -563,6 +542,22 @@ export default function Xiaohongshu() {
   );
   const loadedNotes = visibleNotes.slice(0, loadedCount);
   const selectableNotes = loadedNotes;
+  useEffect(() => {
+    const validIds = new Set(visibleNotes.map((note) => note.id));
+    setSelectedIds((previous) => {
+      if (previous.size === 0) return previous;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of previous) {
+        if (validIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : previous;
+    });
+  }, [visibleNotes]);
+  const selectedLoadedCount = selectableNotes.filter((note) =>
+    selectedIds.has(note.id),
+  ).length;
   const selectedArchives = visibleNotes.filter(
     (note) => selectedIds.has(note.id) && note.status === 'complete',
   );
@@ -595,7 +590,6 @@ export default function Xiaohongshu() {
   const createBatch = trpc.xiaohongshu.createRefreshBatch.useMutation();
   const advanceBatch = trpc.xiaohongshu.advanceRefreshBatch.useMutation();
   const stopBatch = trpc.xiaohongshu.stopRefreshBatch.useMutation();
-  const exportNotes = trpc.xiaohongshu.export.useMutation();
   const saveGroup = trpc.xiaohongshu.saveGroup.useMutation({ retry: false });
   const reorderGroups = trpc.xiaohongshu.reorderGroups.useMutation({
     retry: false,
@@ -1265,7 +1259,10 @@ export default function Xiaohongshu() {
           // The owner partitions filenames; the query version belongs to the
           // entire confirmed scope, including a mixed-author selection.
           send: (_creatorId, noteIds) =>
-            exportNotes.mutateAsync({ ...exportSnapshot, noteIds }),
+            utils.client.xiaohongshu.export.mutate(
+              { ...exportSnapshot, noteIds },
+              { signal: controller.signal },
+            ),
           save: (receipt, part, parts, authorId, authors) => {
             const bytes = Uint8Array.from(atob(receipt.base64), (char) =>
               char.charCodeAt(0),
@@ -1322,7 +1319,7 @@ export default function Xiaohongshu() {
       : await chooseConfirmedDirectory();
     if ('cancelled' in chosen && chosen.cancelled) {
       queuedDownloads.current = [];
-      setMessage('已取消保存，未开始下载。');
+      toast.info('已取消保存，未开始下载。');
       return;
     }
     const pickToken = chosen.pickToken;
@@ -1393,14 +1390,14 @@ export default function Xiaohongshu() {
           ? await authorizeConfirmedDirectory(confirmedDirectory)
           : await chooseConfirmedDirectory();
         if ('cancelled' in chosen && chosen.cancelled) {
-          setMessage('已取消保存，未开始导出。');
+          toast.info('已取消保存，未开始导出。');
           return;
         }
         resolvedDirectory = chosen.directory || resolvedDirectory;
         const controller = new AbortController();
         cacheExportController.current = controller;
         setCacheExporting(true);
-        setMessage(
+        toast.info(
           `正在保存 ${items.length} 篇已选归档到 ${resolvedDirectory}，仅使用缓存。`,
         );
         try {
@@ -2362,7 +2359,7 @@ export default function Xiaohongshu() {
                 size="sm"
                 aria-label="全选已加载"
                 isSelected={allSelected}
-                isIndeterminate={!allSelected && selectedIds.size > 0}
+                isIndeterminate={!allSelected && selectedLoadedCount > 0}
                 isDisabled={!selectableNotes.length}
                 onValueChange={(value) =>
                   setSelectedIds(

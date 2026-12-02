@@ -1,8 +1,7 @@
 import { FailureNotice } from '@web/components/OperationNotice';
 import { Button, Checkbox, Input } from '@nextui-org/react';
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
-import { getAuthCode } from '@web/utils/auth';
-import { serverOriginUrl } from '@web/utils/env';
+import { localDownloadFetch } from '@web/utils/local-download-api';
 import { type TimedArticleVerification } from '@wewe-rss/shared';
 import {
   ArticleDownloadRequestError,
@@ -62,7 +61,11 @@ function singleTaskStatus(raw: unknown): SingleTask | null {
   return task;
 }
 
-export default function ArticleDownload() {
+export default function ArticleDownload({
+  isActive = true,
+}: {
+  isActive?: boolean;
+}) {
   const [url, setUrl] = useState('');
   const [settings, setSettings] = useState<Settings | null>(null);
   const [busy, setBusy] = useState(false);
@@ -87,26 +90,16 @@ export default function ArticleDownload() {
 
   const api = useCallback(
     async (endpoint: string, body?: unknown, signal?: AbortSignal) => {
-      const authCode = getAuthCode();
-      const response = await fetch(
-        `${serverOriginUrl || ''}/download/article${endpoint}`,
-        {
-          method: body === undefined ? 'GET' : 'POST',
-          credentials: 'include',
-          signal,
-          headers: {
-            ...(body === undefined
-              ? {}
-              : { 'Content-Type': 'application/json' }),
-            ...(authCode ? { authorization: authCode } : {}),
-          },
-          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        },
-      );
-      const result = await response.json().catch(() => null);
+      const { response, result } = await localDownloadFetch<
+        Record<string, unknown>
+      >(endpoint, {
+        body,
+        signal,
+      });
       if (!response.ok || !result) {
         throw new ArticleDownloadRequestError(
-          result?.message || '本机保存操作失败，请检查服务或登录状态。',
+          (typeof result?.message === 'string' && result.message) ||
+            '本机保存操作失败，请检查服务或登录状态。',
           verificationFromDownloadError(
             result,
             body && typeof body === 'object'
@@ -115,7 +108,7 @@ export default function ArticleDownload() {
           ),
         );
       }
-      return result;
+      return result as never;
     },
     [],
   );
@@ -137,9 +130,19 @@ export default function ArticleDownload() {
   }, [api]);
 
   useEffect(() => {
+    if (!isActive) return;
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let consecutiveFailures = 0;
+    const scheduleNext = (delayMs: number) => {
+      if (controller.signal.aborted) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (document.visibilityState === 'visible') void poll();
+      }, delayMs);
+    };
     const poll = async () => {
+      let hasRunningTask = false;
       try {
         const response = await api(
           '/single-tasks',
@@ -147,12 +150,16 @@ export default function ArticleDownload() {
           controller.signal,
         );
         if (controller.signal.aborted) return;
+        consecutiveFailures = 0;
         setSingleStatusError('');
         const tasks: SingleTask[] = Array.isArray(response.tasks)
           ? response.tasks
               .map(singleTaskStatus)
               .filter((t: SingleTask | null): t is SingleTask => !!t)
           : [];
+        hasRunningTask = tasks.some((t) =>
+          ['waiting', 'saving'].includes(t.state),
+        );
         setSingleTask((current) => {
           const candidate =
             tasks.find((t) => t.taskId === current?.taskId) ||
@@ -167,21 +174,35 @@ export default function ArticleDownload() {
           return candidate;
         });
       } catch (cause) {
+        consecutiveFailures += 1;
         // Retain the task, but never present a stale waiting receipt as current.
         if (!controller.signal.aborted)
           setSingleStatusError(
             cause instanceof Error ? cause.message : '下载状态读取失败。',
           );
       } finally {
-        if (!controller.signal.aborted) timer = setTimeout(poll, 5000);
+        if (
+          !controller.signal.aborted &&
+          hasRunningTask &&
+          consecutiveFailures === 0
+        ) {
+          scheduleNext(5000);
+        }
       }
     };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && consecutiveFailures === 0) {
+        void poll();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     void poll();
     return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
       controller.abort();
       clearTimeout(timer);
     };
-  }, [api, singleReadAttempt]);
+  }, [api, isActive, singleReadAttempt, singleActive]);
 
   useEffect(() => {
     if (verification?.status !== 'available') return;

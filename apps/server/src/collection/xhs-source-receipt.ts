@@ -41,7 +41,7 @@ export interface SourceReceiptScope {
   owner: DispatchOwner;
 }
 type Tx = Pick<Prisma.TransactionClient, '$queryRaw' | '$executeRaw'>;
-const stages: SafeSourceStage[] = [
+export const SAFE_SOURCE_STAGES: SafeSourceStage[] = [
   'admitted',
   'transport',
   'sent',
@@ -50,6 +50,7 @@ const stages: SafeSourceStage[] = [
   'storage',
   'checkpoint',
 ];
+const stages = SAFE_SOURCE_STAGES;
 const outcomes: SafeSourceOutcome[] = [
   'in-progress',
   'not-sent',

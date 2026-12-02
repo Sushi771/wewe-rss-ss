@@ -39,6 +39,7 @@ console.log('CRON_EXPRESSION: ', process.env.CRON_EXPRESSION);
 
 const mpCache = new LRUCache<string, string>({
   max: 5000,
+  ttl: 1000 * 60 * 30,
 });
 
 type RssArticle = Pick<
@@ -250,12 +251,15 @@ export class FeedsService implements OnApplicationBootstrap, OnModuleDestroy {
     });
   }
 
+  private updateFeedsCronRunning = false;
+
   @Cron(process.env.CRON_EXPRESSION || '35 5,17 * * *', {
     name: 'updateFeeds',
     timeZone: 'Asia/Shanghai',
     disabled: process.env.DISABLE_SCHEDULED_UPDATES === '1',
   })
   async handleUpdateFeedsCron() {
+    if (this.updateFeedsCronRunning) return;
     if (
       process.env.WECHAT2RSS_RECOVERY_HOLD === '1' ||
       process.env.WEWE_MANAGED_RUNTIME_MODE === 'scheduled-dual-v1' ||
@@ -279,37 +283,42 @@ export class FeedsService implements OnApplicationBootstrap, OnModuleDestroy {
       this.logger.error('SCHEDULED_MP_IDS 无效，本轮定时更新未执行');
       return;
     }
-    this.logger.debug('Called handleUpdateFeedsCron');
+    this.updateFeedsCronRunning = true;
+    try {
+      this.logger.debug('Called handleUpdateFeedsCron');
 
-    const feeds = await this.prismaService.feed.findMany({
-      where: { status: 1, ...(mpIds.length ? { id: { in: mpIds } } : {}) },
-      orderBy: [{ order: 'asc' } as any, { createdAt: 'asc' }],
-    });
-    this.logger.debug('feeds length:' + feeds.length);
+      const feeds = await this.prismaService.feed.findMany({
+        where: { status: 1, ...(mpIds.length ? { id: { in: mpIds } } : {}) },
+        orderBy: [{ order: 'asc' } as any, { createdAt: 'asc' }],
+      });
+      this.logger.debug('feeds length:' + feeds.length);
 
-    const updateDelayTime =
-      this.configService.get<ConfigurationType['feed']>(
-        'feed',
-      )!.updateDelayTime;
+      const updateDelayTime =
+        this.configService.get<ConfigurationType['feed']>(
+          'feed',
+        )!.updateDelayTime;
 
-    for (const feed of feeds) {
-      this.logger.debug('feed', feed.id);
-      try {
-        const result = await this.trpcService.refreshMpArticlesAndUpdateFeed(
-          feed.id,
-          1,
-          'scheduled',
-        );
-        this.logger.warn(
-          `[Scheduled Update] ${feed.id}: ${result.status} (${result.coverage}); ${result.message}`,
-        );
+      for (const feed of feeds) {
+        this.logger.debug('feed', feed.id);
+        try {
+          const result = await this.trpcService.refreshMpArticlesAndUpdateFeed(
+            feed.id,
+            1,
+            'scheduled',
+          );
+          this.logger.warn(
+            `[Scheduled Update] ${feed.id}: ${result.status} (${result.coverage}); ${result.message}`,
+          );
 
-        await new Promise((resolve) =>
-          setTimeout(resolve, updateDelayTime * 1e3),
-        );
-      } catch (err) {
-        this.logger.error('handleUpdateFeedsCron error', err);
+          await new Promise((resolve) =>
+            setTimeout(resolve, updateDelayTime * 1e3),
+          );
+        } catch (err) {
+          this.logger.error('handleUpdateFeedsCron error', err);
+        }
       }
+    } finally {
+      this.updateFeedsCronRunning = false;
     }
   }
 
@@ -412,13 +421,16 @@ export class FeedsService implements OnApplicationBootstrap, OnModuleDestroy {
       return content;
     }
     const url = sourceUrl || `https://mp.weixin.qq.com/s/${id}`;
-    content = await this.getHtmlByUrl(url).catch((e) => {
-      this.logger.error(`getHtmlByUrl(${url}) error: ${e.message}`);
-
+    try {
+      content = await this.getHtmlByUrl(url);
+      if (content) {
+        mpCache.set(id, content);
+      }
+      return content;
+    } catch (e: any) {
+      this.logger.error(`getHtmlByUrl(${url}) error: ${e?.message}`);
       return '获取全文失败，请重试~';
-    });
-    mpCache.set(id, content);
-    return content;
+    }
   }
 
   async renderFeed({
@@ -456,10 +468,6 @@ export class FeedsService implements OnApplicationBootstrap, OnModuleDestroy {
       objects: `WeWe-RSS`,
     });
 
-    const feeds = await this.prismaService.feed.findMany({
-      select: { id: true, mpName: true },
-    });
-
     /**mode 高于 globalMode。如果 mode 值存在，取 mode 值*/
     const enableFullText =
       typeof mode === 'string'
@@ -467,12 +475,21 @@ export class FeedsService implements OnApplicationBootstrap, OnModuleDestroy {
         : globalMode === 'fulltext';
 
     const showAuthor = feedInfo.id === 'all';
+    const feedNameMap = showAuthor
+      ? new Map(
+          (
+            await this.prismaService.feed.findMany({
+              select: { id: true, mpName: true },
+            })
+          ).map((f) => [f.id, f.mpName]),
+        )
+      : undefined;
 
     const mapper = async (item) => {
       const { title, id, publishTime, picUrl, mpId } = item;
       const link = item.sourceUrl || `https://mp.weixin.qq.com/s/${id}`;
 
-      const mpName = feeds.find((item) => item.id === mpId)?.mpName || '-';
+      const mpName = feedNameMap?.get(mpId) || '-';
       const published = new Date(publishTime * 1e3);
 
       let content = '';

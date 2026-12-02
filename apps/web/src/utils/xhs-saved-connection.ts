@@ -1,4 +1,4 @@
-import type { MemorySessionInput } from './xhs-memory-connection';
+export type MemorySessionInput = { a1: string; webSession: string };
 
 type Host = {
   origin: string;

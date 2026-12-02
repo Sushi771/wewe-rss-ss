@@ -1,9 +1,5 @@
-import dayjs from 'dayjs';
-import utc from 'dayjs/plugin/utc';
-import timezone from 'dayjs/plugin/timezone';
-
-dayjs.extend(utc);
-dayjs.extend(timezone);
+const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Opt-in recovery of one missed daily cache read, never a supplier update. */
 export function dailyWechat2RssCatchup(
@@ -28,10 +24,10 @@ export function dailyWechat2RssCatchup(
   const minute = Number(match[1]),
     hour = Number(match[2]);
   if (minute > 59 || hour > 23) return;
-  const instant = dayjs(now);
-  if (!instant.isValid()) return;
-  const current = instant.tz('Asia/Shanghai');
-  let due = current.startOf('day').hour(hour).minute(minute);
-  if (due.valueOf() > now) due = due.subtract(1, 'day');
-  return { id, dueTime: due.unix() };
+  const shanghaiMs = now + SHANGHAI_OFFSET_MS;
+  const shanghaiDayStartMs = Math.floor(shanghaiMs / DAY_MS) * DAY_MS;
+  let dueMs =
+    shanghaiDayStartMs + (hour * 60 + minute) * 60_000 - SHANGHAI_OFFSET_MS;
+  if (dueMs > now) dueMs -= DAY_MS;
+  return { id, dueTime: Math.floor(dueMs / 1000) };
 }

@@ -9,12 +9,7 @@ describe('protected Wechat2RSS account actions', () => {
   };
 
   function setup() {
-    const service = new TrpcService(
-      {} as any,
-      config as any,
-      {} as any,
-      {} as any,
-    );
+    const service = new TrpcService({} as any, config as any, {} as any);
     const router = new TrpcRouter(
       service,
       {} as any,

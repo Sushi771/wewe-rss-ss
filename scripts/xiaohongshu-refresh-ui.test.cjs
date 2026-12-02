@@ -233,20 +233,6 @@ function downloadFixture() {
     },
   ).outputText;
   const mod = { exports: {} };
-  const requireMock = (name) =>
-    name === 'react'
-      ? react
-      : name === 'react/jsx-runtime'
-        ? { jsx: element, jsxs: element }
-        : name === '@nextui-org/react'
-          ? { Button: 'Button', Input: 'Input', Checkbox: 'Checkbox' }
-          : name === '@web/utils/auth'
-            ? { getAuthCode: () => '' }
-            : name === '@web/utils/env'
-              ? { serverOriginUrl: '' }
-              : name === 'sonner'
-                ? { toast: { error() {} } }
-                : {};
   const fetchMock = async (endpoint) => {
     if (!retry) throw Error('local service unavailable');
     return {
@@ -257,6 +243,38 @@ function downloadFixture() {
           : { available: false, message: '来源尚未配置' },
     };
   };
+  const localApiMod = { exports: {} };
+  const localApiCompiled = ts.transpileModule(
+    fs.readFileSync('apps/web/src/utils/local-download-api.ts', 'utf8'),
+    { compilerOptions: { module: ts.ModuleKind.CommonJS } },
+  ).outputText;
+  new Function('require', 'exports', 'module', 'fetch', localApiCompiled)(
+    (name) =>
+      name === './auth'
+        ? { getAuthCode: () => '' }
+        : name === './env'
+          ? { serverOriginUrl: '' }
+          : {},
+    localApiMod.exports,
+    localApiMod,
+    fetchMock,
+  );
+  const requireMock = (name) =>
+    name === 'react'
+      ? react
+      : name === 'react/jsx-runtime'
+        ? { jsx: element, jsxs: element }
+        : name === '@nextui-org/react'
+          ? { Button: 'Button', Input: 'Input', Checkbox: 'Checkbox' }
+          : name === '@web/utils/local-download-api'
+            ? localApiMod.exports
+            : name === '@web/utils/auth'
+              ? { getAuthCode: () => '' }
+              : name === '@web/utils/env'
+                ? { serverOriginUrl: '' }
+                : name === 'sonner'
+                  ? { toast: { error() {} } }
+                  : {};
   new Function('require', 'exports', 'module', 'fetch', compiled)(
     requireMock,
     mod.exports,

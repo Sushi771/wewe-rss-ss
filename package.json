@@ -11,6 +11,7 @@
     "vscode": ">=1.79"
   },
   "scripts": {
+    "prepare": "husky",
     "dev": "pnpm run --parallel dev",
     "build:shared": "pnpm --filter @wewe-rss/shared build",
     "build:server": "pnpm --filter @wewe-rss/shared build && pnpm --filter server build",
@@ -25,6 +26,7 @@
     "lint": "pnpm --filter \"*\" lint"
   },
   "devDependencies": {
+    "esbuild": "^0.21.5",
     "husky": "^9.0.11",
     "lint-staged": "^15.2.2",
     "prettier": "^3.2.5",

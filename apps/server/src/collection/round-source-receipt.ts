@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import {
+  SAFE_SOURCE_STAGES,
   safeSourceFailure,
   type SafeSourceStage,
   type SafeSourceOutcome,
@@ -8,15 +9,7 @@ import { RedbookTransportDiagnosticError } from './redbook-client';
 import type { RoundRequest, RoundTx } from './xhs-unbound-round';
 
 type Writer = <T>(work: (tx: RoundTx) => Promise<T>) => Promise<T>;
-const stages: SafeSourceStage[] = [
-  'admitted',
-  'transport',
-  'sent',
-  'response',
-  'parse',
-  'storage',
-  'checkpoint',
-];
+const stages = SAFE_SOURCE_STAGES;
 export const roundSourceReceiptContext = new AsyncLocalStorage<{
   observe(stage: SafeSourceStage, status?: number, notSent?: boolean): void;
 }>();

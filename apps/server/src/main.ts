@@ -10,6 +10,7 @@ import { ConfigurationType } from './configuration';
 import { join } from 'path';
 import { mkdirSync, readFileSync } from 'fs';
 import { assertPrivateConfig, privateAccessGuard } from './private-access';
+import { isLoopbackAddress } from './local-request-guard';
 import { resolveMediaRoot } from './collection/local-media-store';
 import {
   startSnapshotsAfterStartupAudit,
@@ -28,6 +29,13 @@ process.on('unhandledRejection', (reason, promise) => {
 
 process.on('uncaughtException', (err) => {
   console.error('Uncaught Exception:', err);
+  try {
+    stopDailySqliteBackup();
+  } catch {
+    // Best-effort cleanup before exiting.
+  }
+  process.exitCode = 1;
+  setTimeout(() => process.exit(1), 500).unref();
 });
 
 const packageJson = JSON.parse(
@@ -56,12 +64,7 @@ async function bootstrap() {
       Symbol.for('wewe.installed-startup-gate.v1')
     ];
     if (!update) return next();
-    if (
-      req.method !== 'GET' ||
-      !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(
-        req.socket.remoteAddress || '',
-      )
-    )
+    if (req.method !== 'GET' || !isLoopbackAddress(req.socket.remoteAddress))
       return res.status(403).end();
     res.setHeader('Cache-Control', 'no-store');
     try {

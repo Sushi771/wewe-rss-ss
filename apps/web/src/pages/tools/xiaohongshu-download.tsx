@@ -1,8 +1,7 @@
 import { FailureNotice } from '@web/components/OperationNotice';
 import { Button, Checkbox, Input } from '@nextui-org/react';
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
-import { getAuthCode } from '@web/utils/auth';
-import { serverOriginUrl } from '@web/utils/env';
+import { localDownloadJson } from '@web/utils/local-download-api';
 
 type Settings = { directory: string; askEveryTime: boolean };
 type Capability = {
@@ -28,28 +27,13 @@ export default function XiaohongshuDownload() {
   const [saved, setSaved] = useState<Saved | null>(null);
   const request = useRef<AbortController | null>(null);
   const api = useCallback(
-    async (endpoint: string, body?: unknown, signal?: AbortSignal) => {
-      const authCode = getAuthCode();
-      const response = await fetch(
-        `${serverOriginUrl || ''}/download/article${endpoint}${endpoint === '/settings' || endpoint === '/directory' ? '?target=xiaohongshu' : ''}`,
-        {
-          method: body === undefined ? 'GET' : 'POST',
-          credentials: 'include',
-          signal,
-          headers: {
-            ...(body === undefined
-              ? {}
-              : { 'Content-Type': 'application/json' }),
-            ...(authCode ? { authorization: authCode } : {}),
-          },
-          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        },
-      );
-      const result = await response.json().catch(() => null);
-      if (!response.ok || !result)
-        throw new Error(result?.message || '操作失败，请稍后重试。');
-      return result;
-    },
+    (endpoint: string, body?: unknown, signal?: AbortSignal) =>
+      localDownloadJson(endpoint, {
+        body,
+        signal,
+        target: 'xiaohongshu',
+        fallbackErrorMessage: '操作失败，请稍后重试。',
+      }),
     [],
   );
 

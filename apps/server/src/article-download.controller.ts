@@ -31,6 +31,7 @@ import { PreparedArticle, ArticlePreparation } from './article-local-save';
 import { exportSourceFromFeed } from './article-export-source';
 import { pickArticleDirectory } from './article-folder-picker';
 import { privateOnlineMode } from './private-access';
+import { isLoopbackAddress, isLoopbackHostname } from './local-request-guard';
 import { PrismaService } from './prisma/prisma.service';
 import { prepareWechat2RssSingleDownload } from './wechat2rss-single-download';
 import { TrpcService } from './trpc/trpc.service';
@@ -164,12 +165,7 @@ export class ArticleDownloadController implements OnModuleDestroy {
   private readonly logger = new Logger(ArticleDownloadController.name);
 
   private authorized(req: Req, res: Res, mutation: boolean) {
-    if (
-      privateOnlineMode() ||
-      !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(
-        req.socket.remoteAddress || '',
-      )
-    ) {
+    if (privateOnlineMode() || !isLoopbackAddress(req.socket.remoteAddress)) {
       res.status(403).json({ message: '保存到 Obsidian 仅支持本机桌面访问。' });
       return false;
     }
@@ -180,8 +176,7 @@ export class ArticleDownloadController implements OnModuleDestroy {
     }
     try {
       const host = new URL(`${req.protocol}://${req.get('host')}`);
-      if (!['127.0.0.1', 'localhost', '[::1]'].includes(host.hostname))
-        throw new Error();
+      if (!isLoopbackHostname(host.hostname)) throw new Error();
       const origin = req.headers.origin;
       if (
         (mutation && !origin) ||

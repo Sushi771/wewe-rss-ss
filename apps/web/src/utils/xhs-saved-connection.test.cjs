@@ -1,7 +1,10 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const ts = require('../../node_modules/typescript');
+const path = require('node:path');
+const ts = require(
+  require.resolve('typescript', { paths: [path.resolve(__dirname, '../..')] }),
+);
 const compiled = ts.transpileModule(
   fs.readFileSync(
     require('node:path').join(__dirname, 'xhs-saved-connection.ts'),

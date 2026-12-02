@@ -121,9 +121,11 @@ export function useFeedBrowseState(sourceId?: string) {
   }, []);
   const clearBrowseState = useCallback(() => {
     forgetBrowsePositions(browserStorage('sessionStorage'));
-    if (location.search) navigate(location.pathname, { replace: true });
+    const nextRoute = location.pathname;
+    if (location.search) navigate(nextRoute, { replace: true });
     setState((previous) => ({
       ...previous,
+      route: nextRoute,
       filters: emptyBrowseFilters(),
       generation: previous.generation + 1,
     }));

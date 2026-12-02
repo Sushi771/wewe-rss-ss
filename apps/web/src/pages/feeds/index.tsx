@@ -137,7 +137,8 @@ const Feeds = () => {
 
   const { mutateAsync: addSubscriptionBatch, isLoading: isGetMpInfoLoading } =
     trpc.feed.addSubscriptionBatch.useMutation({ retry: false });
-  const { mutateAsync: updateMpInfo } = trpc.feed.edit.useMutation({});
+  const { mutateAsync: updateMpInfo, isLoading: isUpdateMpInfoLoading } =
+    trpc.feed.edit.useMutation({});
 
   const [isAddingSubscriptions, setIsAddingSubscriptions] = useState(false);
   const isAddFeedLoading = isGetMpInfoLoading || isAddingSubscriptions;
@@ -263,10 +264,14 @@ const Feeds = () => {
 
   const [wxsLink, setWxsLink] = useState('');
   const handleOpenAdd = () => {
-    if (!addingSubscriptions.current) onOpen();
+    if (!addingSubscriptions.current) {
+      setAddMessages([]);
+      onOpen();
+    }
   };
   const handleCancelAdd = () => {
     cancelSubscriptions.current = true;
+    setAddMessages([]);
     onClose();
   };
   const [isManageMode, setIsManageMode] = useState(false);
@@ -1652,12 +1657,21 @@ const Feeds = () => {
                       <div className="flex items-center">
                         <Switch
                           size="sm"
+                          isDisabled={isUpdateMpInfoLoading}
                           onValueChange={async (value) => {
-                            await updateMpInfo({
-                              id: currentMpInfo.id,
-                              data: { status: value ? 1 : 0 },
-                            });
-                            await refetchFeedList();
+                            try {
+                              await updateMpInfo({
+                                id: currentMpInfo.id,
+                                data: { status: value ? 1 : 0 },
+                              });
+                              await refetchFeedList();
+                            } catch (error) {
+                              toast.error(
+                                error instanceof Error
+                                  ? error.message
+                                  : '更新定时开关失败，请稍后重试',
+                              );
+                            }
                           }}
                           isSelected={currentMpInfo?.status === 1}
                         >
@@ -1681,10 +1695,13 @@ const Feeds = () => {
                           className="h-8 w-8 min-w-0"
                           isLoading={isGetHistoryArticlesLoading}
                           onPress={async () => {
-                            if (inProgressHistoryMp?.id === currentMpInfo.id) {
-                              await getHistoryArticles({ mpId: '' });
-                            } else {
-                              try {
+                            try {
+                              if (
+                                inProgressHistoryMp?.id === currentMpInfo.id
+                              ) {
+                                await getHistoryArticles({ mpId: '' });
+                                toast.info('已请求停止获取历史文章');
+                              } else {
                                 const result = await getHistoryArticles({
                                   mpId: currentMpInfo.id,
                                 });
@@ -1699,30 +1716,34 @@ const Feeds = () => {
                                     <FailureNotice error={result.message} />,
                                   );
                                 else toast.warning(result.message);
-                              } catch (error) {
-                                rememberUpdate(
-                                  currentMpInfo.id,
-                                  'error',
-                                  error instanceof Error
-                                    ? error.message
-                                    : '历史采集失败',
-                                );
-                                toast.error(
-                                  <FailureNotice
-                                    error={
-                                      error instanceof Error
-                                        ? error.message
-                                        : '历史采集失败'
-                                    }
-                                  />,
-                                );
-                              } finally {
-                                await refetchFeedList();
-                                await queryUtils.article.list.reset();
-                                await queryUtils.article.summary.invalidate();
                               }
+                            } catch (error) {
+                              const fallbackMsg =
+                                inProgressHistoryMp?.id === currentMpInfo.id
+                                  ? '停止历史采集失败'
+                                  : '历史采集失败';
+                              rememberUpdate(
+                                currentMpInfo.id,
+                                'error',
+                                error instanceof Error
+                                  ? error.message
+                                  : fallbackMsg,
+                              );
+                              toast.error(
+                                <FailureNotice
+                                  error={
+                                    error instanceof Error
+                                      ? error.message
+                                      : fallbackMsg
+                                  }
+                                />,
+                              );
+                            } finally {
+                              await refetchFeedList();
+                              await queryUtils.article.list.reset();
+                              await queryUtils.article.summary.invalidate();
+                              await refetchInProgressHistoryMp();
                             }
-                            await refetchInProgressHistoryMp();
                           }}
                         >
                           <svg

@@ -5,7 +5,6 @@ import {
   prepareXhsOriginalLink,
   resolveXhsSubscriptionWithBudget,
 } from '../collection/xhs-source-request-policy';
-import { XhsWholeCreatorService } from '../collection/xhs-whole-creator.service';
 import {
   prepareBodySearch,
   bodySearchCoverage,
@@ -78,6 +77,12 @@ import {
   metricLabels,
   Metrics,
 } from '../collection/collection-format';
+import {
+  isLocalOriginUrl,
+  isLocalRequest,
+  isLocalSameOriginRequest,
+  isLoopbackAddress,
+} from '../local-request-guard';
 
 export function isLocalXhsStatusRequest(input: {
   method: string;
@@ -89,55 +94,11 @@ export function isLocalXhsStatusRequest(input: {
   const origin = `${input.protocol}://${input.host}`;
   return (
     input.method === 'GET' &&
-    ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(
-      input.remoteAddress || '',
-    ) &&
-    /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(origin) &&
+    isLoopbackAddress(input.remoteAddress) &&
+    isLocalOriginUrl(origin) &&
     (input.origin === undefined || input.origin === origin)
   );
 }
-
-const xhsFullHistoryInput = z
-  .object({
-    bindings: z
-      .array(
-        z
-          .object({ creatorId: z.string().uuid(), jobId: z.string().uuid() })
-          .strict(),
-      )
-      .length(3),
-    maxRequests: z.number().int().min(1).max(100000),
-    phaseLimits: z
-      .object({
-        profile: z.number().int().nonnegative().max(100000),
-        list: z.number().int().nonnegative().max(100000),
-        detail: z.number().int().nonnegative().max(100000),
-        media: z.number().int().nonnegative().max(100000),
-      })
-      .strict(),
-  })
-  .strict();
-
-const xhsFullUnknownInput = z
-  .object({
-    reviewId: z.string().regex(/^unbound-[a-f0-9]{64}$/),
-    operationId: z.string().uuid(),
-    creatorId: z.string().uuid(),
-    jobId: z.string().uuid(),
-    expectedTarget: z.string().regex(/^[A-Za-z0-9_-]{1,128}:[a-f0-9]{64}$/),
-  })
-  .strict();
-const xhsFullNarrowInput = z
-  .object({
-    reviewId: z.string().regex(/^unbound-[a-f0-9]{64}$/),
-    creatorId: z.string().uuid(),
-    jobId: z.string().uuid(),
-  })
-  .strict();
-const xhsScheduledPolicyInput = xhsFullHistoryInput
-  .omit({ bindings: true })
-  .extend({ creatorIds: z.array(z.string().uuid()).length(3) })
-  .strict();
 
 @Injectable()
 export class TrpcRouter {
@@ -152,7 +113,6 @@ export class TrpcRouter {
     @Optional() private readonly xhsSubscriptions?: XhsSubscriptionService,
     @Optional() private readonly xhsRuntime?: XhsSubscriptionRuntime,
     @Optional() private readonly xhsEngagement?: XhsEngagementService,
-    @Optional() private readonly xhsWhole?: XhsWholeCreatorService,
     @Optional() private readonly xhsBatch?: XhsBatchSubscriptionService,
   ) {}
 
@@ -1185,7 +1145,6 @@ export class TrpcRouter {
           throw new TRPCError({
             code: 'INTERNAL_SERVER_ERROR',
             message: '获取文章内容失败',
-            cause: err.stack,
           });
         }
       }),
@@ -1209,6 +1168,11 @@ export class TrpcRouter {
           });
         const { obsidianPath } =
           this.configService.get<ConfigurationType['feed']>('feed')!;
+        if (!obsidianPath?.trim())
+          throw new TRPCError({
+            code: 'PRECONDITION_FAILED',
+            message: '未配置 OBSIDIAN_PATH 本地保存目录',
+          });
         return saveCachedArticleBatch(
           this.prismaService,
           input.ids,
@@ -1239,6 +1203,11 @@ export class TrpcRouter {
 
         const { obsidianPath } =
           this.configService.get<ConfigurationType['feed']>('feed')!;
+        if (!obsidianPath?.trim())
+          throw new TRPCError({
+            code: 'PRECONDITION_FAILED',
+            message: '未配置 OBSIDIAN_PATH 本地保存目录',
+          });
 
         try {
           // Batch export calls this same mutation per ID. Share the tool's
@@ -1285,7 +1254,6 @@ export class TrpcRouter {
           throw new TRPCError({
             code: 'INTERNAL_SERVER_ERROR',
             message: `保存到 Obsidian 失败: ${err.message}`,
-            cause: err.stack,
           });
         }
       }),
@@ -1352,10 +1320,7 @@ export class TrpcRouter {
       .mutation(async ({ input, ctx }) => {
         this.requireLocalXhsConnection(ctx);
         try {
-          const connected = await this.xhsRuntime!.connectSession(input);
-          return input.persist && this.xhsWhole
-            ? await this.xhsWhole.verifyKnownAuthenticationAfterConnection()
-            : connected;
+          return await this.xhsRuntime!.connectSession(input);
         } catch (error) {
           throw new TRPCError({
             code: 'PRECONDITION_FAILED',
@@ -1367,10 +1332,7 @@ export class TrpcRouter {
       async ({ ctx }) => {
         this.requireLocalXhsConnection(ctx);
         try {
-          const connected = await this.xhsRuntime!.restoreSession();
-          return this.xhsWhole
-            ? await this.xhsWhole.verifyKnownAuthenticationAfterConnection()
-            : connected;
+          return await this.xhsRuntime!.restoreSession();
         } catch (error) {
           throw new TRPCError({
             code: 'PRECONDITION_FAILED',
@@ -1739,548 +1701,6 @@ export class TrpcRouter {
         this.requireLocalXhsAccess(ctx);
         return this.xhsEngagement!.collect(input);
       }),
-    prepareXhsHistoryHandoff: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            jobId: z.string().min(1).max(128),
-            generationId: z.string().uuid(),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.prepareHistoryHandoff(input),
-        );
-      }),
-    confirmXhsHistoryHandoff: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            jobId: z.string().min(1).max(128),
-            generationId: z.string().uuid(),
-            digest: z.string().regex(/^[a-f0-9]{64}$/),
-            confirm: z.literal(true),
-            acknowledgedLoginAndVerification: z.boolean().optional(),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.confirmHistoryHandoff(input),
-        );
-      }),
-    prepareAuthSessionThreePageRound: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            creatorIds: z
-              .array(z.string().regex(/^[A-Za-z0-9_-]{1,128}$/))
-              .length(3),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.prepareAuthSessionThreePageRound(input),
-        );
-      }),
-    confirmAuthSessionThreePageRound: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            creatorIds: z
-              .array(z.string().regex(/^[A-Za-z0-9_-]{1,128}$/))
-              .length(3),
-            digest: z.string().regex(/^[a-f0-9]{64}$/),
-            acknowledgedUnknownScope: z.literal(true),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.confirmAuthSessionThreePageRound(input),
-        );
-      }),
-    prepareFullHistoryUnknownReview: this.trpcService.protectedProcedure
-      .input(xhsFullUnknownInput)
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.prepareFullHistoryUnknownReview(input),
-        );
-      }),
-    confirmFullHistoryUnknownReview: this.trpcService.protectedProcedure
-      .input(
-        xhsFullUnknownInput
-          .extend({
-            digest: z.string().regex(/^[a-f0-9]{64}$/),
-            acknowledgedUnknownOwner: z.literal(true),
-            acknowledgedIncompleteNoteExclusion: z.literal(true),
-            acknowledgedDuplicateDirectoryRead: z.literal(true),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.confirmFullHistoryUnknownReview(input),
-        );
-      }),
-    prepareFullHistoryNarrowReview: this.trpcService.protectedProcedure
-      .input(xhsFullNarrowInput)
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.prepareFullHistoryNarrowReview(input),
-        );
-      }),
-    confirmFullHistoryNarrowReview: this.trpcService.protectedProcedure
-      .input(
-        xhsFullNarrowInput
-          .extend({
-            digest: z.string().regex(/^[a-f0-9]{64}$/),
-            acknowledgedUnknownExclusions: z.literal(true),
-            acknowledgedDuplicateDirectoryRead: z.literal(true),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.confirmFullHistoryNarrowReview(input),
-        );
-      }),
-    prepareScheduledPolicy: this.trpcService.protectedProcedure
-      .input(xhsScheduledPolicyInput)
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.prepareScheduledPolicy(input),
-        );
-      }),
-    confirmScheduledPolicy: this.trpcService.protectedProcedure
-      .input(
-        xhsScheduledPolicyInput
-          .extend({
-            digest: z.string().regex(/^[a-f0-9]{64}$/),
-            acknowledgedRecurringCollection: z.literal(true),
-            acknowledgedUnknownScope: z.literal(true),
-            acknowledgedDuplicateDirectoryRead: z.literal(true),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.confirmScheduledPolicy(input),
-        );
-      }),
-    prepareWholeCreatorFullHistory: this.trpcService.protectedProcedure
-      .input(xhsFullHistoryInput)
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.prepareWholeCreatorFullHistory(input),
-        );
-      }),
-    confirmWholeCreatorFullHistory: this.trpcService.protectedProcedure
-      .input(
-        xhsFullHistoryInput
-          .extend({
-            digest: z.string().regex(/^[a-f0-9]{64}$/),
-            acknowledgedUnknownScope: z.literal(true),
-            acknowledgedDuplicateDirectoryRead: z.literal(true),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.confirmWholeCreatorFullHistory(input),
-        );
-      }),
-    executeWholeCreatorFullHistory: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            reviewId: z.string().regex(/^unbound-[a-f0-9]{64}$/),
-            jobId: z.string().uuid(),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.executeWholeCreatorFullHistory(input),
-        );
-      }),
-    prepareUnboundThreePageRound: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            rootReviewId: z
-              .string()
-              .regex(/^unbound-[a-f0-9]{64}$/)
-              .optional(),
-            creatorIds: z
-              .array(z.string().regex(/^[A-Za-z0-9_-]{1,128}$/))
-              .length(3),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.prepareUnboundThreePageRound(input),
-        );
-      }),
-    confirmUnboundThreePageRound: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            rootReviewId: z
-              .string()
-              .regex(/^unbound-[a-f0-9]{64}$/)
-              .optional(),
-            creatorIds: z
-              .array(z.string().regex(/^[A-Za-z0-9_-]{1,128}$/))
-              .length(3),
-            digest: z.string().regex(/^[a-f0-9]{64}$/),
-            acknowledgedUnknownScope: z.literal(true),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.confirmUnboundThreePageRound(input),
-        );
-      }),
-    executeUnboundThreePageRound: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({ reviewId: z.string().regex(/^unbound-[a-f0-9]{64}$/) })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.executeUnboundThreePageRound(input),
-        );
-      }),
-    prepareLegacyPendingOwnerReview:
-      this.trpcService.protectedProcedure.mutation(({ ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.prepareLegacyPendingOwnerReview(),
-        );
-      }),
-    confirmLegacyPendingOwnerReview: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            digest: z.string().regex(/^[a-f0-9]{64}$/),
-            acknowledgedUnknownScope: z.literal(true),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.confirmLegacyPendingOwnerReview(input),
-        );
-      }),
-    reviewWholeCreatorGeneration: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            jobId: z.string().min(1).max(128),
-            generationId: z.string().uuid(),
-            confirmUnknown: z.literal(true),
-            excludeUnknown: z.literal(true).optional(),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.reviewGeneration(input),
-        );
-      }),
-    prepareWholeCreatorGeneration: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            jobId: z.string().min(1).max(128),
-            profileUrl: z.string().min(1).max(8192),
-            confirmUnknown: z.literal(true),
-            phaseLimits: z
-              .object({
-                profile: z.number().int().nonnegative(),
-                list: z.number().int().nonnegative(),
-                detail: z.number().int().nonnegative(),
-                media: z.number().int().nonnegative(),
-                metrics: z.number().int().nonnegative(),
-              })
-              .strict()
-              .default({
-                profile: 100000,
-                list: 100000,
-                detail: 100000,
-                media: 100000,
-                metrics: 100000,
-              }),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.prepareGeneration(input),
-        );
-      }),
-    executeWholeCreatorGeneration: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            jobId: z.string().min(1).max(128),
-            generationId: z.string().uuid(),
-            confirmUnknown: z.literal(true),
-            pickToken: z.string().max(128).optional(),
-            selectedIds: z
-              .array(z.string().min(1).max(300))
-              .min(1)
-              .max(1000)
-              .optional(),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.executeGeneration(input),
-        );
-      }),
-    resumeWholeCreatorMedia: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            jobId: z.string().min(1).max(128),
-            generationId: z.string().uuid(),
-            noteIds: z.array(z.string().min(1).max(300)).min(1).max(1000),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() => this.xhsWhole!.resumeMedia(input));
-      }),
-    resumeWholeCreatorMissingBasic: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            jobId: z.string().min(1).max(128),
-            generationId: z.string().uuid(),
-            noteIds: z.array(z.string().min(1).max(300)).min(1).max(1000),
-            bounded: z.literal(true).optional(),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.resumeMissingBasic(input),
-        );
-      }),
-    prepareWholeCreatorReviewedAttempt: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            jobId: z.string().min(1).max(128),
-            confirmUnknownRetry: z.literal(true),
-            confirmLegacyUnknown: z.literal(true).optional(),
-            excludedNoteId: z
-              .string()
-              .regex(/^[a-zA-Z0-9_-]{1,128}$/)
-              .optional(),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.prepareReviewedAttempt(input),
-        );
-      }),
-    executeWholeCreatorReviewedAttempt: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            jobId: z.string().min(1).max(128),
-            attemptId: z.string().regex(/^[a-f0-9]{64}$/),
-            url: z.string().min(1).max(8192),
-            confirmUnknownRetry: z.literal(true),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.executeReviewedAttempt(input),
-        );
-      }),
-    prepareWholeCreatorReviewedContext: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            jobId: z.string().min(1).max(128),
-            excludedNoteId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
-            confirmUnknownRetry: z.literal(true),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.prepareReviewedContext(input),
-        );
-      }),
-    executeWholeCreatorReviewedContext: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            jobId: z.string().min(1).max(128),
-            contextId: z.string().regex(/^[a-f0-9]{64}$/),
-            confirmUnknownRetry: z.literal(true),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.executeReviewedContext(input),
-        );
-      }),
-    reviewWholeCreatorUnknown: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            jobId: z.string().min(1).max(128),
-            expectedAuthorId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
-            expectedMarker: z
-              .string()
-              .regex(/^xhs:dispatch-pending:whole:[a-f0-9-]{36}$/),
-            expectedNoteId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
-            decision: z.enum(['defer', 'request-retry']),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsWhole!.reviewUnknown(input);
-      }),
-    wholeCreatorJobs: this.trpcService.protectedProcedure
-      .input(z.object({ creatorId: z.string().min(1).max(128) }).strict())
-      .query(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx, true);
-        return this.xhsWhole!.recent(input.creatorId);
-      }),
-    startWholeCreator: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            creatorId: z.string().min(1).max(128),
-            requestLimit: z.number().int().min(1).max(100000).default(100000),
-            intervalMs: z.number().int().min(1000).max(60000).default(5000),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsWhole!.start(input);
-      }),
-    prepareWholeCreatorHistoryGrant: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            creatorId: z.string().min(1).max(128),
-            expectedAuthorId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
-            jobId: z.string().uuid().optional(),
-            requestLimit: z.number().int().min(1).max(100000).default(100000),
-            intervalMs: z.number().int().min(1000).max(60000).default(5000),
-            phaseLimits: z
-              .object({
-                profile: z.number().int().nonnegative(),
-                list: z.number().int().nonnegative(),
-                detail: z.number().int().nonnegative(),
-                media: z.number().int().nonnegative(),
-                metrics: z.number().int().nonnegative(),
-              })
-              .strict()
-              .default({
-                profile: 100000,
-                list: 100000,
-                detail: 100000,
-                media: 100000,
-                metrics: 100000,
-              }),
-            confirmHistoryGrant: z.literal(true),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.prepareHistoryGrant(input),
-        );
-      }),
-    extendWholeCreatorHistoryPhase: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            id: z.string().uuid(),
-            phase: z.enum(['profile', 'list', 'detail', 'media', 'metrics']),
-            newLimit: z.number().int().min(1).max(100000),
-            confirmHistoryGrant: z.literal(true),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsSourceOperation(() =>
-          this.xhsWhole!.extendHistoryPhase(input),
-        );
-      }),
-    resumeWholeCreator: this.trpcService.protectedProcedure
-      .input(z.object({ id: z.string().uuid() }).strict())
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsWhole!.resume(input.id);
-      }),
-    extendWholeCreatorBudget: this.trpcService.protectedProcedure
-      .input(
-        z
-          .object({
-            id: z.string().uuid(),
-            additional: z.number().int().min(1).max(100000),
-          })
-          .strict(),
-      )
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsWhole!.extend(input.id, input.additional);
-      }),
-    cancelWholeCreator: this.trpcService.protectedProcedure
-      .input(z.object({ id: z.string().uuid() }).strict())
-      .mutation(({ input, ctx }) => {
-        this.requireLocalXhsAccess(ctx);
-        return this.xhsWhole!.cancel(input.id);
-      }),
     refreshMetrics: this.trpcService.protectedProcedure
       .input(
         z
@@ -2517,22 +1937,8 @@ export class TrpcRouter {
               remoteAddress: req.socket.remoteAddress,
               origin: req.headers.origin,
             }),
-            isLocalSave:
-              ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(
-                req.socket.remoteAddress || '',
-              ) &&
-              /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(
-                `${req.protocol}://${req.get('host')}`,
-              ) &&
-              req.headers.origin === `${req.protocol}://${req.get('host')}`,
-            isLocal:
-              ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(
-                req.socket.remoteAddress || '',
-              ) &&
-              (!req.headers.origin ||
-                /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(
-                  req.headers.origin,
-                )),
+            isLocalSave: isLocalSameOriginRequest(req),
+            isLocal: isLocalRequest(req),
           };
         },
         middleware: (req, res, next) => {

@@ -1,25 +1,20 @@
-import { createHash } from 'node:crypto';
-import { XhsSubscriptionError } from './xhs-subscription-errors';
+import {
+  assertCancellationReview as check,
+  cancellationHash as hash,
+  cancellationPack as pack,
+  isCancellationIntegerTime as time,
+  isCancellationObject as object,
+  isCancellationSha as sha,
+  isCancellationUuid as uuid,
+  type CancellationBatchRow as Batch,
+  type CancellationItemRow as Item,
+  type CancellationReader as Reader,
+  type CancellationTx as Tx,
+} from './xhs-local-cancellation-common';
 import { readScheduledKnownAuthProof } from './xhs-scheduled-review-scope';
 
 /** Local settlement evidence only. It never grants or dispatches source work. */
 export const SCHEDULED_LOCAL_CANCELLATION = 'xhs-batch-local-cancellation-v2';
-type Reader = {
-  $queryRaw<T>(sql: TemplateStringsArray, ...values: any[]): Promise<T>;
-  $queryRawUnsafe?: <T>(sql: string, ...values: any[]) => Promise<T>;
-};
-type Tx = Reader & {
-  $executeRaw(sql: TemplateStringsArray, ...values: any[]): Promise<number>;
-};
-type Batch = { id: string; state: string; created_at: string };
-type Item = {
-  batch_id: string;
-  position: number;
-  creator_id: string;
-  operation_id: string | null;
-  state: string;
-  outcome: string | null;
-};
 type Stop = {
   creator_id: string;
   generation: number;
@@ -52,21 +47,6 @@ export type ScheduledCancellationReceipt = {
   originalItems: Item[];
   scheduledProof: Proof;
 };
-const pack = (v: unknown) =>
-  JSON.stringify(v, (_, x) => (typeof x === 'bigint' ? String(x) : x));
-const hash = (v: unknown) => createHash('sha256').update(pack(v)).digest('hex');
-const object = (v: unknown): v is Record<string, any> =>
-  !!v && typeof v === 'object' && !Array.isArray(v);
-const sha = (v: unknown): v is string =>
-  typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
-const uuid = (v: unknown): v is string =>
-  typeof v === 'string' &&
-  /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(v);
-const time = (v: unknown): v is string =>
-  typeof v === 'string' && /^\d+$/.test(v);
-function check(v: unknown): asserts v {
-  if (!v) throw new XhsSubscriptionError('XHS_BATCH_LOCAL_REVIEW_REQUIRED');
-}
 
 export function matchesScheduledLocalStop(
   receipt: ScheduledCancellationReceipt,

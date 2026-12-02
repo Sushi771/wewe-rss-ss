@@ -1,5 +1,17 @@
-import { createHash } from 'node:crypto';
 import { XhsSubscriptionError } from './xhs-subscription-errors';
+import {
+  assertCancellationReview as check,
+  cancellationHash as hash,
+  cancellationPack as pack,
+  isCancellationIntegerTime as integerTime,
+  isCancellationObject as object,
+  isCancellationSha as sha,
+  isCancellationUuid as uuid,
+  type CancellationBatchRow as Batch,
+  type CancellationItemRow as Item,
+  type CancellationReader as Reader,
+  type CancellationTx as Tx,
+} from './xhs-local-cancellation-common';
 import {
   assertScheduledLocalStops,
   confirmScheduledLocalCancellation,
@@ -16,23 +28,7 @@ export class XhsBatchOperationCancelledError extends XhsSubscriptionError {
   }
 }
 
-type Reader = {
-  $queryRaw<T>(sql: TemplateStringsArray, ...values: any[]): Promise<T>;
-  $queryRawUnsafe?: <T>(sql: string, ...values: any[]) => Promise<T>;
-};
-type Tx = Reader & {
-  $executeRaw(sql: TemplateStringsArray, ...values: any[]): Promise<number>;
-};
 export const BATCH_LOCAL_CANCELLATION = 'xhs-batch-local-cancellation-v1';
-type Batch = { id: string; state: string; created_at: string };
-type Item = {
-  batch_id: string;
-  position: number;
-  creator_id: string;
-  operation_id: string | null;
-  state: string;
-  outcome: string | null;
-};
 type TaskRow = {
   id: string;
   creator_id: string;
@@ -40,22 +36,7 @@ type TaskRow = {
   document: string;
   updated_at: string;
 };
-const uuid = (x: unknown): x is string =>
-  typeof x === 'string' &&
-  /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(x);
-const sha = (x: unknown): x is string =>
-  typeof x === 'string' && /^[a-f0-9]{64}$/.test(x);
-const pack = (x: unknown) =>
-  JSON.stringify(x, (_, v) => (typeof v === 'bigint' ? String(v) : v));
-const hash = (x: unknown) => createHash('sha256').update(pack(x)).digest('hex');
-function check(v: unknown): asserts v {
-  if (!v) throw new XhsSubscriptionError('XHS_BATCH_LOCAL_REVIEW_REQUIRED');
-}
-function object(x: unknown): x is Record<string, any> {
-  return !!x && typeof x === 'object' && !Array.isArray(x);
-}
 const emptyObject = (x: unknown) => object(x) && Object.keys(x).length === 0;
-const integerTime = (x: unknown) => typeof x === 'string' && /^\d+$/.test(x);
 
 /** A narrow positive proof of the observed legacy failure, never absence alone. */
 function unsentTask(row: TaskRow, operationId: string, creatorId: string) {
