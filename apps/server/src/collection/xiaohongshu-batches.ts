@@ -44,8 +44,9 @@ export class XiaohongshuBatches {
   /** Read-only preview: returns only a digest and the exact cancelled scope. */
   async prepareLocalCancellation(batchId: string) {
     await this.xhs.assertBatchLocalCancellationIdle();
-    const plan = await this.db.$transaction((tx) =>
-      prepareBatchLocalCancellation(tx, batchId),
+    const plan = await this.db.$transaction(
+      (tx) => prepareBatchLocalCancellation(tx, batchId),
+      { maxWait: 15_000, timeout: 15_000 },
     );
     return plan.state === 'cancelled'
       ? {
@@ -105,8 +106,9 @@ export class XiaohongshuBatches {
     const result = await sqliteWrites.protectedWrite(
       async () => {
         await this.xhs.assertBatchLocalCancellationIdle();
-        const plan = await this.db.$transaction((tx) =>
-          prepareBatchLocalCancellation(tx, input.batchId),
+        const plan = await this.db.$transaction(
+          (tx) => prepareBatchLocalCancellation(tx, input.batchId),
+          { maxWait: 15_000, timeout: 15_000 },
         );
         if (
           plan.digest !== input.digest ||
@@ -148,29 +150,32 @@ export class XiaohongshuBatches {
         incrementalWrite(this.db, 65536, async () => {
           await assertIncrementalWriteAdmission();
           await this.xhs.assertBatchLocalCancellationIdle();
-          return this.db.$transaction(async (tx) => {
-            await assertIncrementalTransaction(tx);
-            if (database) {
-              const rows = await tx.$queryRawUnsafe<
-                Array<{ name: string; file: string }>
-              >('PRAGMA database_list');
-              const main = rows.find((row) => row.name === 'main');
-              if (
-                !main?.file ||
-                (await realpath(main.file)) !== database ||
-                (await fingerprint(database)) !== version
-              )
-                throw new XhsSubscriptionError(
-                  'XHS_BATCH_LOCAL_REVIEW_CHANGED',
-                );
-            }
-            return confirmBatchLocalCancellation(
-              tx,
-              input,
-              backupSha256,
-              Date.now(),
-            );
-          });
+          return this.db.$transaction(
+            async (tx) => {
+              await assertIncrementalTransaction(tx);
+              if (database) {
+                const rows = await tx.$queryRawUnsafe<
+                  Array<{ name: string; file: string }>
+                >('PRAGMA database_list');
+                const main = rows.find((row) => row.name === 'main');
+                if (
+                  !main?.file ||
+                  (await realpath(main.file)) !== database ||
+                  (await fingerprint(database)) !== version
+                )
+                  throw new XhsSubscriptionError(
+                    'XHS_BATCH_LOCAL_REVIEW_CHANGED',
+                  );
+              }
+              return confirmBatchLocalCancellation(
+                tx,
+                input,
+                backupSha256,
+                Date.now(),
+              );
+            },
+            { maxWait: 15_000, timeout: 15_000 },
+          );
         }),
     );
     const sourceStatusRefreshed =
@@ -204,31 +209,35 @@ export class XiaohongshuBatches {
       ids.some((id) => !id || id.length > 128)
     )
       throw new Error('XHS_BATCH_INVALID');
-    await this.db.$transaction(async (tx) => {
-      const previous = await tx.$queryRaw<
-        Array<{ id: string }>
-      >`SELECT id FROM xhs_refresh_batches WHERE id=${id}`;
-      if (previous.length) {
-        const items = await tx.$queryRaw<
-          Array<{ creator_id: string }>
-        >`SELECT creator_id FROM xhs_refresh_batch_items WHERE batch_id=${id} ORDER BY position`;
-        if (
-          JSON.stringify(items.map((i) => i.creator_id)) !== JSON.stringify(ids)
-        )
-          throw new Error('XHS_BATCH_ID_CONFLICT');
-        return;
-      }
-      for (const creatorId of ids) {
-        const creator = await tx.xhsCreator.findUnique({
-          where: { id: creatorId },
-          select: { enabled: true },
-        });
-        if (!creator?.enabled) throw new Error('XHS_BATCH_CREATOR_INVALID');
-      }
-      await tx.$executeRaw`INSERT INTO xhs_refresh_batches(id,state,created_at) VALUES(${id},'running',${Date.now()})`;
-      for (const [position, creatorId] of ids.entries())
-        await tx.$executeRaw`INSERT INTO xhs_refresh_batch_items(batch_id,position,creator_id,state) VALUES(${id},${position},${creatorId},'queued')`;
-    });
+    await this.db.$transaction(
+      async (tx) => {
+        const previous = await tx.$queryRaw<
+          Array<{ id: string }>
+        >`SELECT id FROM xhs_refresh_batches WHERE id=${id}`;
+        if (previous.length) {
+          const items = await tx.$queryRaw<
+            Array<{ creator_id: string }>
+          >`SELECT creator_id FROM xhs_refresh_batch_items WHERE batch_id=${id} ORDER BY position`;
+          if (
+            JSON.stringify(items.map((i) => i.creator_id)) !==
+            JSON.stringify(ids)
+          )
+            throw new Error('XHS_BATCH_ID_CONFLICT');
+          return;
+        }
+        for (const creatorId of ids) {
+          const creator = await tx.xhsCreator.findUnique({
+            where: { id: creatorId },
+            select: { enabled: true },
+          });
+          if (!creator?.enabled) throw new Error('XHS_BATCH_CREATOR_INVALID');
+        }
+        await tx.$executeRaw`INSERT INTO xhs_refresh_batches(id,state,created_at) VALUES(${id},'running',${Date.now()})`;
+        for (const [position, creatorId] of ids.entries())
+          await tx.$executeRaw`INSERT INTO xhs_refresh_batch_items(batch_id,position,creator_id,state) VALUES(${id},${position},${creatorId},'queued')`;
+      },
+      { maxWait: 15_000, timeout: 15_000 },
+    );
     return this.status(id);
   }
 
@@ -275,44 +284,48 @@ export class XiaohongshuBatches {
   }
 
   async stop(id: string) {
-    const operation = await this.db.$transaction(async (tx) => {
-      const rows = await tx.$queryRaw<
-        Batch[]
-      >`SELECT id,state FROM xhs_refresh_batches WHERE id=${id}`;
-      if (rows.length !== 1) throw new Error('XHS_BATCH_NOT_FOUND');
-      if (rows[0].state === 'complete') return null;
-      const reserved = await tx.$queryRaw<
-        Item[]
-      >`SELECT position,creator_id,operation_id,state,outcome FROM xhs_refresh_batch_items WHERE batch_id=${id} AND state='reserved'`;
-      if (reserved.length > 1) throw new Error('XHS_BATCH_CORRUPT');
-      if (rows[0].state === 'stopped') return reserved[0]?.operation_id ?? null;
-      if (reserved.length) {
-        const item = reserved[0];
-        if (!item.operation_id) throw new Error('XHS_BATCH_CORRUPT');
-        const op = item.operation_id;
-        const task = await tx.$queryRaw<
-          Array<{ id: string }>
-        >`SELECT id FROM xhs_subscription_tasks WHERE id=${op} AND creator_id=${item.creator_id}`;
-        // A task reservation is not a legacy source request. Preserve its own
-        // checkpoint/fence; never manufacture a stopped legacy job for it.
-        if (!task.length) {
-          const changed =
-            await tx.$executeRaw`UPDATE xhs_refresh_jobs SET state='stopped' WHERE creator_id=${item.creator_id} AND owner=${op} AND state='running'`;
-          if (!changed) {
-            const existing = await tx.$queryRaw<
-              Array<{ state: string }>
-            >`SELECT state FROM xhs_refresh_jobs WHERE creator_id=${item.creator_id} AND owner=${op}`;
-            if (!existing.length)
-              await tx.$executeRaw`INSERT INTO xhs_refresh_jobs(creator_id,generation,owner,started_at,state) SELECT ${item.creator_id},COALESCE(MAX(generation),0)+1,${op},${Date.now()},'stopped' FROM xhs_refresh_jobs WHERE creator_id=${item.creator_id}`;
-            else if (!['stopped', 'complete'].includes(existing[0].state))
-              throw new Error('XHS_BATCH_STOP_UNCONFIRMED');
+    const operation = await this.db.$transaction(
+      async (tx) => {
+        const rows = await tx.$queryRaw<
+          Batch[]
+        >`SELECT id,state FROM xhs_refresh_batches WHERE id=${id}`;
+        if (rows.length !== 1) throw new Error('XHS_BATCH_NOT_FOUND');
+        if (rows[0].state === 'complete') return null;
+        const reserved = await tx.$queryRaw<
+          Item[]
+        >`SELECT position,creator_id,operation_id,state,outcome FROM xhs_refresh_batch_items WHERE batch_id=${id} AND state='reserved'`;
+        if (reserved.length > 1) throw new Error('XHS_BATCH_CORRUPT');
+        if (rows[0].state === 'stopped')
+          return reserved[0]?.operation_id ?? null;
+        if (reserved.length) {
+          const item = reserved[0];
+          if (!item.operation_id) throw new Error('XHS_BATCH_CORRUPT');
+          const op = item.operation_id;
+          const task = await tx.$queryRaw<
+            Array<{ id: string }>
+          >`SELECT id FROM xhs_subscription_tasks WHERE id=${op} AND creator_id=${item.creator_id}`;
+          // A task reservation is not a legacy source request. Preserve its own
+          // checkpoint/fence; never manufacture a stopped legacy job for it.
+          if (!task.length) {
+            const changed =
+              await tx.$executeRaw`UPDATE xhs_refresh_jobs SET state='stopped' WHERE creator_id=${item.creator_id} AND owner=${op} AND state='running'`;
+            if (!changed) {
+              const existing = await tx.$queryRaw<
+                Array<{ state: string }>
+              >`SELECT state FROM xhs_refresh_jobs WHERE creator_id=${item.creator_id} AND owner=${op}`;
+              if (!existing.length)
+                await tx.$executeRaw`INSERT INTO xhs_refresh_jobs(creator_id,generation,owner,started_at,state) SELECT ${item.creator_id},COALESCE(MAX(generation),0)+1,${op},${Date.now()},'stopped' FROM xhs_refresh_jobs WHERE creator_id=${item.creator_id}`;
+              else if (!['stopped', 'complete'].includes(existing[0].state))
+                throw new Error('XHS_BATCH_STOP_UNCONFIRMED');
+            }
           }
         }
-      }
-      await tx.$executeRaw`UPDATE xhs_refresh_batches SET state='stopped' WHERE id=${id}`;
-      await tx.$executeRaw`UPDATE xhs_refresh_batch_items SET state='cancelled' WHERE batch_id=${id} AND state='queued'`;
-      return reserved[0]?.operation_id ?? null;
-    });
+        await tx.$executeRaw`UPDATE xhs_refresh_batches SET state='stopped' WHERE id=${id}`;
+        await tx.$executeRaw`UPDATE xhs_refresh_batch_items SET state='cancelled' WHERE batch_id=${id} AND state='queued'`;
+        return reserved[0]?.operation_id ?? null;
+      },
+      { maxWait: 15_000, timeout: 15_000 },
+    );
     if (operation) {
       const tasks = await this.db.$queryRaw<
         Array<{ id: string }>
@@ -336,27 +349,30 @@ export class XiaohongshuBatches {
       { kind: 'xhs-batch', id },
       await taskDatabaseFor(this.db),
     );
-    const reservation = await this.db.$transaction(async (tx) => {
-      const rows = await tx.$queryRaw<
-        Batch[]
-      >`SELECT id,state FROM xhs_refresh_batches WHERE id=${id}`;
-      if (rows.length !== 1) throw new Error('XHS_BATCH_NOT_FOUND');
-      if (!['running', 'paused'].includes(rows[0].state)) return null;
-      const existing = await tx.$queryRaw<
-        Item[]
-      >`SELECT position,creator_id,operation_id,state,outcome FROM xhs_refresh_batch_items WHERE batch_id=${id} AND state='reserved'`;
-      if (existing.length > 1) throw new Error('XHS_BATCH_CORRUPT');
-      if (existing.length) return { item: existing[0], fresh: false };
-      if (rows[0].state === 'paused') return null;
-      const next = await tx.$queryRaw<
-        Item[]
-      >`SELECT position,creator_id,operation_id,state,outcome FROM xhs_refresh_batch_items WHERE batch_id=${id} AND state='queued' ORDER BY position LIMIT 1`;
-      if (!next.length) {
-        await tx.$executeRaw`UPDATE xhs_refresh_batches SET state='complete' WHERE id=${id} AND state='running'`;
-        return null;
-      }
-      return { item: next[0], fresh: true };
-    });
+    const reservation = await this.db.$transaction(
+      async (tx) => {
+        const rows = await tx.$queryRaw<
+          Batch[]
+        >`SELECT id,state FROM xhs_refresh_batches WHERE id=${id}`;
+        if (rows.length !== 1) throw new Error('XHS_BATCH_NOT_FOUND');
+        if (!['running', 'paused'].includes(rows[0].state)) return null;
+        const existing = await tx.$queryRaw<
+          Item[]
+        >`SELECT position,creator_id,operation_id,state,outcome FROM xhs_refresh_batch_items WHERE batch_id=${id} AND state='reserved'`;
+        if (existing.length > 1) throw new Error('XHS_BATCH_CORRUPT');
+        if (existing.length) return { item: existing[0], fresh: false };
+        if (rows[0].state === 'paused') return null;
+        const next = await tx.$queryRaw<
+          Item[]
+        >`SELECT position,creator_id,operation_id,state,outcome FROM xhs_refresh_batch_items WHERE batch_id=${id} AND state='queued' ORDER BY position LIMIT 1`;
+        if (!next.length) {
+          await tx.$executeRaw`UPDATE xhs_refresh_batches SET state='complete' WHERE id=${id} AND state='running'`;
+          return null;
+        }
+        return { item: next[0], fresh: true };
+      },
+      { maxWait: 15_000, timeout: 15_000 },
+    );
     if (!reservation) return this.status(id);
     let { item } = reservation;
     if (reservation.fresh) {
@@ -453,62 +469,66 @@ export class XiaohongshuBatches {
         }
       }
     }
-    await this.db.$transaction(async (tx) => {
-      const b = await tx.$queryRaw<
-        Batch[]
-      >`SELECT id,state FROM xhs_refresh_batches WHERE id=${id}`;
-      if (b.length !== 1 || !['running', 'paused'].includes(b[0].state)) return;
-      const current = await tx.$queryRaw<
-        Item[]
-      >`SELECT position,creator_id,operation_id,state,outcome FROM xhs_refresh_batch_items WHERE batch_id=${id} AND position=${item.position}`;
-      if (
-        current.length === 1 &&
-        current[0].operation_id === item.operation_id &&
-        ['complete', 'partial'].includes(current[0].state)
-      )
-        return;
-      if (
-        current.length !== 1 ||
-        current[0].state !== 'reserved' ||
-        current[0].operation_id !== item.operation_id
-      )
-        throw new Error('XHS_BATCH_CHANGED');
-      if (!receipt) {
-        await tx.$executeRaw`UPDATE xhs_refresh_batches SET state='paused' WHERE id=${id} AND state IN ('running','paused')`;
-        return;
-      }
-      const outcome = receipt;
-      const accepted =
-        outcome.status === 'complete' ||
-        (outcome.status === 'partial' &&
-          outcome.failureScope === 'article' &&
-          Number.isSafeInteger(outcome.failedCount) &&
-          outcome.failedCount! > 0);
-      const historyReceipt =
-        outcome.historyExcludedCount !== undefined &&
-        JSON.stringify(
-          await readBatchHistoryReceipt(
-            tx,
-            id,
-            item.creator_id,
-            item.operation_id!,
-          ),
-        ) === JSON.stringify(outcome);
-      if (!accepted && !historyReceipt) {
-        await tx.$executeRaw`UPDATE xhs_refresh_batches SET state='paused' WHERE id=${id} AND state IN ('running','paused')`;
-        return;
-      }
-      const serialized = legacyReceipt ?? JSON.stringify(outcome);
-      const state = outcome.status;
-      if (!legacyReceipt)
-        await tx.$executeRaw`INSERT INTO xhs_refresh_jobs(creator_id,generation,owner,started_at,state,outcome) SELECT ${item.creator_id},COALESCE(MAX(generation),0)+1,${item.operation_id},${Date.now()},'complete',${serialized} FROM xhs_refresh_jobs WHERE creator_id=${item.creator_id}`;
-      await tx.$executeRaw`UPDATE xhs_refresh_batch_items SET state=${state},outcome=${serialized} WHERE batch_id=${id} AND position=${item.position} AND state='reserved'`;
-      const remaining = await tx.$queryRaw<
-        Array<{ n: bigint }>
-      >`SELECT COUNT(*) n FROM xhs_refresh_batch_items WHERE batch_id=${id} AND state='queued'`;
-      const nextState = Number(remaining[0].n) === 0 ? 'complete' : 'running';
-      await tx.$executeRaw`UPDATE xhs_refresh_batches SET state=${nextState} WHERE id=${id} AND state IN ('running','paused')`;
-    });
+    await this.db.$transaction(
+      async (tx) => {
+        const b = await tx.$queryRaw<
+          Batch[]
+        >`SELECT id,state FROM xhs_refresh_batches WHERE id=${id}`;
+        if (b.length !== 1 || !['running', 'paused'].includes(b[0].state))
+          return;
+        const current = await tx.$queryRaw<
+          Item[]
+        >`SELECT position,creator_id,operation_id,state,outcome FROM xhs_refresh_batch_items WHERE batch_id=${id} AND position=${item.position}`;
+        if (
+          current.length === 1 &&
+          current[0].operation_id === item.operation_id &&
+          ['complete', 'partial'].includes(current[0].state)
+        )
+          return;
+        if (
+          current.length !== 1 ||
+          current[0].state !== 'reserved' ||
+          current[0].operation_id !== item.operation_id
+        )
+          throw new Error('XHS_BATCH_CHANGED');
+        if (!receipt) {
+          await tx.$executeRaw`UPDATE xhs_refresh_batches SET state='paused' WHERE id=${id} AND state IN ('running','paused')`;
+          return;
+        }
+        const outcome = receipt;
+        const accepted =
+          outcome.status === 'complete' ||
+          (outcome.status === 'partial' &&
+            outcome.failureScope === 'article' &&
+            Number.isSafeInteger(outcome.failedCount) &&
+            outcome.failedCount! > 0);
+        const historyReceipt =
+          outcome.historyExcludedCount !== undefined &&
+          JSON.stringify(
+            await readBatchHistoryReceipt(
+              tx,
+              id,
+              item.creator_id,
+              item.operation_id!,
+            ),
+          ) === JSON.stringify(outcome);
+        if (!accepted && !historyReceipt) {
+          await tx.$executeRaw`UPDATE xhs_refresh_batches SET state='paused' WHERE id=${id} AND state IN ('running','paused')`;
+          return;
+        }
+        const serialized = legacyReceipt ?? JSON.stringify(outcome);
+        const state = outcome.status;
+        if (!legacyReceipt)
+          await tx.$executeRaw`INSERT INTO xhs_refresh_jobs(creator_id,generation,owner,started_at,state,outcome) SELECT ${item.creator_id},COALESCE(MAX(generation),0)+1,${item.operation_id},${Date.now()},'complete',${serialized} FROM xhs_refresh_jobs WHERE creator_id=${item.creator_id}`;
+        await tx.$executeRaw`UPDATE xhs_refresh_batch_items SET state=${state},outcome=${serialized} WHERE batch_id=${id} AND position=${item.position} AND state='reserved'`;
+        const remaining = await tx.$queryRaw<
+          Array<{ n: bigint }>
+        >`SELECT COUNT(*) n FROM xhs_refresh_batch_items WHERE batch_id=${id} AND state='queued'`;
+        const nextState = Number(remaining[0].n) === 0 ? 'complete' : 'running';
+        await tx.$executeRaw`UPDATE xhs_refresh_batches SET state=${nextState} WHERE id=${id} AND state IN ('running','paused')`;
+      },
+      { maxWait: 15_000, timeout: 15_000 },
+    );
     return this.status(id);
   }
 }

@@ -542,10 +542,13 @@ export class XhsSubscriptionService implements OnModuleInit {
       incrementalWrite(this.db, bytes, () =>
         sqliteWrites.write(async () => {
           await assertIncrementalWriteAdmission();
-          return this.db.$transaction(async (tx) => {
-            await assertIncrementalTransaction(tx);
-            return fn(tx);
-          });
+          return this.db.$transaction(
+            async (tx) => {
+              await assertIncrementalTransaction(tx);
+              return fn(tx);
+            },
+            { maxWait: 15_000, timeout: 15_000 },
+          );
         }),
       );
     return this.source?.sourceStorage

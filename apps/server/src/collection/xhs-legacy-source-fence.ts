@@ -285,6 +285,44 @@ export type LegacyBatchTask = {
   creatorId: string;
 };
 
+async function isSettledStoppedBatchTask(db: LegacyXhsQuery, item: any) {
+  const rows = await db.$queryRaw<
+    Array<{ id: string; creator_id: string; state: string; document: string }>
+  >`SELECT id,creator_id,state,document FROM xhs_subscription_tasks WHERE id=${item.operation_id}`;
+  if (rows.length !== 1) return false;
+  const row = rows[0];
+  if (
+    row.id !== item.operation_id ||
+    row.creator_id !== item.creator_id ||
+    !['blocked', 'cancelled', 'failed'].includes(row.state)
+  )
+    return false;
+  let doc: any;
+  try {
+    doc = JSON.parse(row.document);
+  } catch {
+    return false;
+  }
+  if (
+    !doc ||
+    typeof doc !== 'object' ||
+    Array.isArray(doc) ||
+    doc.taskId !== row.id ||
+    doc.creatorId !== row.creator_id ||
+    doc.state !== row.state ||
+    doc.kind !== 'list' ||
+    doc.sourceActive ||
+    doc.sourcePreflight ||
+    (Array.isArray(doc.sourceUnknowns) && doc.sourceUnknowns.length > 0)
+  )
+    return false;
+  return (
+    row.state === 'cancelled' ||
+    doc.code === 'XHS_SCHEDULE_SOURCE_BLOCKED' ||
+    doc.taskFailure?.dispatched === false
+  );
+}
+
 export async function readLegacyXhsSourceFence(
   db: LegacyXhsQuery,
   candidate?: LegacyBatchTask,
@@ -553,6 +591,16 @@ export async function readLegacyXhsSourceFence(
         continue;
       }
       const job = byOwner.get(item.operation_id);
+      if (
+        !job &&
+        batch.state === 'stopped' &&
+        item.state === 'reserved' &&
+        item.outcome === null &&
+        operation(item.operation_id) &&
+        (await isSettledStoppedBatchTask(db, item))
+      ) {
+        continue;
+      }
       if (
         !operation(item.operation_id) ||
         !job ||

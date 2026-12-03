@@ -16,6 +16,8 @@ import {
 } from './xhs-source-request-policy';
 import { XhsSubscriptionService } from './xhs-subscription.service';
 import { XiaohongshuBatches } from './xiaohongshu-batches';
+import { readLegacyXhsSourceFence } from './xhs-legacy-source-fence';
+import { scheduledTaskId } from './xhs-scheduled-admission';
 
 jest.setTimeout(30000);
 
@@ -472,6 +474,174 @@ describe('Xiaohongshu batch refresh, early stop and randomized cooldown', () => 
         const jobRows = await db.$queryRaw<Array<{ n: bigint }>>`
           SELECT COUNT(*) n FROM xhs_refresh_jobs WHERE owner=${firstReserved!.operationId!}`;
         expect(Number(jobRows[0].n)).toBe(1);
+      } finally {
+        runtime.onModuleDestroy();
+        await db.$executeRawUnsafe('DELETE FROM xhs_refresh_batch_items');
+        await db.$executeRawUnsafe('DELETE FROM xhs_refresh_batches');
+        await db.$executeRawUnsafe('DELETE FROM xhs_refresh_jobs');
+        await db.$executeRawUnsafe('DELETE FROM xhs_subscription_tasks');
+        await db.$executeRawUnsafe('DELETE FROM xhs_metric_snapshots');
+        await db.$executeRawUnsafe('DELETE FROM xhs_request_budgets');
+        await db.xhsNote.deleteMany();
+        await db.xhsCreator.deleteMany();
+      }
+    });
+
+    it('unblocks subsequent batches after stopping a non-dispatched blocked batch task while still fencing tasks with active or unknown source state', async () => {
+      const c1 = randomUUID(),
+        c2 = randomUUID();
+      const a1 = 'author-stop-1',
+        a2 = 'author-stop-2';
+      await db.xhsCreator.createMany({
+        data: [
+          {
+            id: c1,
+            displayName: 'Creator Stop 1',
+            profileUrl: `https://www.xiaohongshu.com/user/profile/${a1}`,
+            externalAuthorId: a1,
+            enabled: true,
+          },
+          {
+            id: c2,
+            displayName: 'Creator Stop 2',
+            profileUrl: `https://www.xiaohongshu.com/user/profile/${a2}`,
+            externalAuthorId: a2,
+            enabled: true,
+          },
+        ],
+      });
+      await db.$executeRaw`INSERT INTO xhs_request_budgets(id,request_limit,used,next_at,interval_ms) VALUES('xhs:source-total',100,0,0,0) ON CONFLICT(id) DO UPDATE SET request_limit=100,used=0,next_at=0,interval_ms=0`;
+
+      const api = jest.fn(async (request: any) => {
+        const url = new URL(request.url);
+        if (url.pathname.endsWith('/user/otherinfo')) {
+          return {
+            status: 200,
+            url: request.url,
+            body: {
+              success: true,
+              code: 0,
+              data: { targetId: url.searchParams.get('target_user_id') },
+            },
+          };
+        }
+        return {
+          status: 200,
+          url: request.url,
+          body: {
+            success: true,
+            code: 0,
+            data: { notes: [], has_more: false, cursor: '' },
+          },
+        };
+      });
+
+      const runtime = new XhsSubscriptionRuntime({
+        enabled: () => true,
+        api,
+        requirePersistentRisk: true,
+        profileParser: (_raw, authorId) => ({
+          id: authorId,
+          name: authorId,
+          profileUrl: `https://www.xiaohongshu.com/user/profile/${authorId}`,
+        }),
+      });
+      runtime.bindRiskStore(new XhsSourceRiskStore(db as any));
+      bindXhsSourceTotalBudget(db as any, runtime);
+      bindXhsFullHistoryRuntime(db as any, runtime);
+      await runtime.connectSession({
+        a1: 'synthetic-a1',
+        webSession: 'synthetic-session',
+      });
+
+      const service: any = new XhsSubscriptionService(db as any, runtime);
+      const batches = new XiaohongshuBatches(db as any, service);
+
+      try {
+        const batch1 = randomUUID();
+        const task1 = scheduledTaskId(`batch/${batch1}`, c1, 'basic');
+        const blockedDoc = {
+          schedule: { round: `batch/${batch1}`, phase: 'basic' },
+          taskId: task1,
+          creatorId: c1,
+          kind: 'list',
+          state: 'blocked',
+          noteIds: [],
+          items: {},
+          total: 0,
+          completed: 0,
+          skipped: 0,
+          failed: 0,
+          remaining: 0,
+          message: '任务已停止，请检查安全连接和来源数据。',
+          code: 'XHS_STORAGE_FAILED',
+          historyExcludedIds: [],
+          taskFailure: {
+            phase: 'prepare',
+            code: 'XHS_STORAGE_FAILED',
+            errorKind: 'Error',
+            dispatched: false,
+          },
+        };
+        await db.$executeRaw`INSERT INTO xhs_refresh_batches(id,state,created_at) VALUES(${batch1},'paused',${Date.now()})`;
+        await db.$executeRaw`INSERT INTO xhs_refresh_batch_items(batch_id,position,creator_id,operation_id,state) VALUES(${batch1},0,${c1},${task1},'reserved')`;
+        await db.$executeRaw`INSERT INTO xhs_refresh_batch_items(batch_id,position,creator_id,state) VALUES(${batch1},1,${c2},'queued')`;
+        await db.$executeRaw`INSERT INTO xhs_subscription_tasks(id,creator_id,state,document,updated_at) VALUES(${task1},${c1},'blocked',${JSON.stringify(blockedDoc)},${BigInt(Date.now())})`;
+
+        const stopped = await batches.stop(batch1);
+        expect(stopped.state).toBe('stopped');
+        expect(stopped.items[0].state).toBe('reserved');
+
+        expect(await readLegacyXhsSourceFence(db as any)).toEqual({
+          state: 'clear',
+        });
+
+        const batch2 = randomUUID();
+        let current = await batches.create(batch2, [c1, c2]);
+        expect(current.state).toBe('running');
+
+        for (let step = 0; step < 20 && current.state === 'running'; step++) {
+          current = await batches.advance(batch2);
+          const reserved = current.items.find(
+            (item) => item.state === 'reserved' && item.operationId,
+          );
+          if (reserved) {
+            for (let poll = 0; poll < 200; poll++) {
+              const t = await service.task({ taskId: reserved.operationId! });
+              if (!['queued', 'running'].includes(t.state) && !t.settling) {
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 10));
+            }
+          }
+        }
+        expect(current.state).toBe('complete');
+        expect(current.items.every((item) => item.state === 'complete')).toBe(
+          true,
+        );
+
+        // Tasks carrying active or unknown source state must remain fenced.
+        await db.$executeRaw`UPDATE xhs_subscription_tasks SET document=${JSON.stringify(
+          {
+            ...blockedDoc,
+            sourceActive: { owner: 'synthetic-owner' },
+          },
+        )} WHERE id=${task1}`;
+        expect(await readLegacyXhsSourceFence(db as any)).toEqual({
+          state: 'blocked',
+          reason: 'state',
+        });
+
+        await db.$executeRaw`UPDATE xhs_subscription_tasks SET document=${JSON.stringify(
+          {
+            ...blockedDoc,
+            sourceUnknowns: [{ marker: 'synthetic-marker' }],
+          },
+        )} WHERE id=${task1}`;
+        expect(await readLegacyXhsSourceFence(db as any)).toEqual({
+          state: 'blocked',
+          reason: 'state',
+        });
       } finally {
         runtime.onModuleDestroy();
         await db.$executeRawUnsafe('DELETE FROM xhs_refresh_batch_items');

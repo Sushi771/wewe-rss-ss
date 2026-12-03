@@ -298,10 +298,13 @@ export class XhsSourceRiskStore {
     return incrementalWrite(this.db, 8192, () =>
       sqliteWrites.write(async () => {
         await assertIncrementalWriteAdmission();
-        return this.db.$transaction(async (tx) => {
-          await assertIncrementalTransaction(tx);
-          return run(tx);
-        });
+        return this.db.$transaction(
+          async (tx) => {
+            await assertIncrementalTransaction(tx);
+            return run(tx);
+          },
+          { maxWait: 15_000, timeout: 15_000 },
+        );
       }),
     );
   }
