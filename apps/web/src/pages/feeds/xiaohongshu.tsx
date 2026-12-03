@@ -732,6 +732,7 @@ export default function Xiaohongshu() {
     const controller = new AbortController();
     let lastInvalidateAt = 0;
     let lastCompleted = -1;
+    let lastStage: string | undefined;
     void watchSubscriptionTask({
       taskId: reserved.operationId,
       query: (input) => taskApiRef.current.subscriptionApi.task.query(input),
@@ -744,13 +745,16 @@ export default function Xiaohongshu() {
           task: next,
         });
         const now = Date.now();
+        const stageChanged = next.collectionStage !== lastStage;
         if (
           !taskFinished(next) &&
-          next.completed !== lastCompleted &&
-          now - lastInvalidateAt >= 3000
+          (stageChanged ||
+            (next.completed !== lastCompleted &&
+              now - lastInvalidateAt >= 3000))
         ) {
           lastInvalidateAt = now;
           lastCompleted = next.completed;
+          lastStage = next.collectionStage;
           void taskApiRef.current.utils.xiaohongshu.list.invalidate();
           void taskApiRef.current.utils.xiaohongshu.notes.invalidate();
         }
@@ -2193,8 +2197,8 @@ export default function Xiaohongshu() {
             }
           >
             <p className="py-1 text-xs text-neutral-500">
-              更新方式：只查新笔记（整页均为已收录时自动停止）· 请求间隔：2–3
-              秒随机
+              更新方式：查新笔记并补齐发布时间与互动数据（不下载正文和媒体，已有完整数据自动跳过）·
+              请求间隔：2–3 秒随机
             </p>
             <ul className="space-y-1 py-1">
               {batch.items.map((item) => {

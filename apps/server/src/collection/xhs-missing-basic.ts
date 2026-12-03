@@ -1,5 +1,8 @@
 import type { PrismaService } from '../prisma/prisma.service';
-import { readXhsMetrics } from './xhs-engagement-store';
+import {
+  isCompleteNoteMetricSnapshot,
+  readXhsMetrics,
+} from './xhs-engagement-store';
 import type { XhsDiagnosedMetrics } from './xhs-engagement-contract';
 import { XhsSubscriptionError } from './xhs-subscription-errors';
 
@@ -35,24 +38,7 @@ export async function selectMissingBasic(
     return (
       !Number.isSafeInteger(row.publishTime) ||
       row.publishTime <= 0 ||
-      !metrics ||
-      !Number.isSafeInteger(metrics.collectedAt) ||
-      metrics.collectedAt <= 0 ||
-      !metrics.contract ||
-      !['source-only', 'verified-response'].includes(metrics.evidence) ||
-      ['likes', 'collects', 'shares', 'comments'].some((k) => {
-        const at =
-          metrics.valueCollectedAt &&
-          Object.prototype.hasOwnProperty.call(metrics.valueCollectedAt, k)
-            ? metrics.valueCollectedAt[k]
-            : metrics.collectedAt;
-        return (
-          !Number.isSafeInteger(metrics.values?.[k]) ||
-          (metrics.values[k] as number) < 0 ||
-          !Number.isSafeInteger(at) ||
-          at <= 0
-        );
-      })
+      !isCompleteNoteMetricSnapshot(metrics)
     );
   });
   const jobs = await db.$queryRaw<

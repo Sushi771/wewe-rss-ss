@@ -49,7 +49,7 @@ function fieldDiagnostic(
       : Array.isArray(value)
         ? 'array'
         : typeof value;
-  const parsed = xhsExactCount(value);
+  const parsed = xhsInteractCount(value, present);
   const result =
     parsed !== null
       ? 'parsed'
@@ -85,6 +85,11 @@ export function xhsExactCount(v: unknown): number | null {
   if (typeof v === 'string' && /^(0|[1-9]\d{0,15})$/.test(v)) v = Number(v);
   return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null;
 }
+/** Xiaohongshu note interact_info encodes explicit zero counts as "". */
+export function xhsInteractCount(v: unknown, present: boolean): number | null {
+  if (present && v === '') return 0;
+  return xhsExactCount(v);
+}
 export function xhsNoteMetrics(
   card: unknown,
   at = Date.now(),
@@ -97,12 +102,19 @@ export function xhsNoteMetrics(
       ? 'object'
       : 'invalid';
   const info = object(rawInfo);
+  const interactField = (key: string) =>
+    container === 'object'
+      ? xhsInteractCount(
+          info[key],
+          Object.prototype.hasOwnProperty.call(info, key),
+        )
+      : null;
   return {
     values: {
-      likes: xhsExactCount(info.liked_count),
-      collects: xhsExactCount(info.collected_count),
-      shares: xhsExactCount(info.share_count),
-      comments: xhsExactCount(info.comment_count),
+      likes: interactField('liked_count'),
+      collects: interactField('collected_count'),
+      shares: interactField('share_count'),
+      comments: interactField('comment_count'),
     },
     fieldDiagnostics: {
       collects: fieldDiagnostic(info, 'collected_count', container),

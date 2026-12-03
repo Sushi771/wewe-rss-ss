@@ -18,6 +18,12 @@ import { XhsSubscriptionService } from './xhs-subscription.service';
 import { XiaohongshuBatches } from './xiaohongshu-batches';
 import { readLegacyXhsSourceFence } from './xhs-legacy-source-fence';
 import { scheduledTaskId } from './xhs-scheduled-admission';
+import {
+  xhsExactCount,
+  xhsNoteMetrics,
+  XHS_ENGAGEMENT_CONTRACT,
+} from './xhs-engagement-contract';
+import { readXhsMetrics, saveXhsMetrics } from './xhs-engagement-store';
 
 jest.setTimeout(30000);
 
@@ -120,13 +126,18 @@ describe('Xiaohongshu batch refresh, early stop and randomized cooldown', () => 
         ],
       });
 
-      // Creator 1 already has page-1 notes saved; pages 2 and 3 should never be requested.
+      // Creator 1 already has page-1 notes + complete metrics saved; pages 2 and 3 should never be requested.
       // Creator 2 has a pinned old note + a new note on page 1, and all old notes on page 2;
       // page 3 should never be requested, and the new note after the pinned one must still be collected.
+      const completeIds = [
+        JSON.stringify(['xiaohongshu', 'note', 'c1-p1-n1']),
+        JSON.stringify(['xiaohongshu', 'note', 'c2-pinned-old']),
+        JSON.stringify(['xiaohongshu', 'note', 'c2-p2-old']),
+      ];
       await db.xhsNote.createMany({
         data: [
           {
-            id: JSON.stringify(['xiaohongshu', 'note', 'c1-p1-n1']),
+            id: completeIds[0],
             creatorId: c1,
             title: 'c1 old 1',
             publishTime: 100,
@@ -134,7 +145,7 @@ describe('Xiaohongshu batch refresh, early stop and randomized cooldown', () => 
             status: 'listed',
           },
           {
-            id: JSON.stringify(['xiaohongshu', 'note', 'c2-pinned-old']),
+            id: completeIds[1],
             creatorId: c2,
             title: 'c2 pinned old',
             publishTime: 90,
@@ -142,7 +153,7 @@ describe('Xiaohongshu batch refresh, early stop and randomized cooldown', () => 
             status: 'listed',
           },
           {
-            id: JSON.stringify(['xiaohongshu', 'note', 'c2-p2-old']),
+            id: completeIds[2],
             creatorId: c2,
             title: 'c2 page 2 old',
             publishTime: 80,
@@ -151,6 +162,14 @@ describe('Xiaohongshu batch refresh, early stop and randomized cooldown', () => 
           },
         ],
       });
+      for (const noteId of completeIds) {
+        await saveXhsMetrics(db as any, 'note', noteId, {
+          values: { likes: 5, collects: 1, shares: 0, comments: 2 },
+          collectedAt: 1700000000000,
+          contract: XHS_ENGAGEMENT_CONTRACT,
+          evidence: 'source-only',
+        });
+      }
 
       // Seed an obsolete scheduled-recurring-policy-v1 row that only covers c1 (missing c2),
       // mirroring real DBs after adding a new creator; manual batch refresh must still succeed for both.
@@ -185,6 +204,13 @@ describe('Xiaohongshu batch refresh, early stop and randomized cooldown', () => 
       await db.$executeRaw`INSERT INTO xhs_request_budgets(id,request_limit,used,next_at,interval_ms) VALUES('xhs:source-total',100,0,0,0) ON CONFLICT(id) DO UPDATE SET request_limit=100,used=0,next_at=0,interval_ms=0`;
 
       const listRequests: Array<{ userId: string; cursor: string }> = [];
+      const detailRequests: string[] = [];
+      const authorByNote: Record<string, string> = {
+        'c1-p1-n1': a1,
+        'c2-pinned-old': a2,
+        'c2-p1-new': a2,
+        'c2-p2-old': a2,
+      };
       const api = jest.fn(async (request: any) => {
         const url = new URL(request.url);
         if (url.pathname.endsWith('/user/otherinfo')) {
@@ -193,6 +219,43 @@ describe('Xiaohongshu batch refresh, early stop and randomized cooldown', () => 
             status: 200,
             url: request.url,
             body: { success: true, code: 0, data: { targetId } },
+          };
+        }
+        if (url.pathname.endsWith('/api/sns/web/v1/feed')) {
+          const body =
+            typeof request.body === 'string'
+              ? JSON.parse(request.body)
+              : request.body;
+          const noteId = body?.source_note_id ?? '';
+          detailRequests.push(noteId);
+          return {
+            status: 200,
+            url: request.url,
+            body: {
+              success: true,
+              code: 0,
+              data: {
+                items: [
+                  {
+                    id: noteId,
+                    note_card: {
+                      note_id: noteId,
+                      type: 'normal',
+                      title: noteId,
+                      desc: 'body',
+                      time: 1700000000000,
+                      user: { user_id: authorByNote[noteId] ?? a2 },
+                      interact_info: {
+                        liked_count: '12',
+                        collected_count: '',
+                        share_count: '',
+                        comment_count: '3',
+                      },
+                    },
+                  },
+                ],
+              },
+            },
           };
         }
         const userId = url.searchParams.get('user_id') ?? '';
@@ -312,11 +375,23 @@ describe('Xiaohongshu batch refresh, early stop and randomized cooldown', () => 
           { userId: a2, cursor: '' },
           { userId: a2, cursor: 'p2' },
         ]);
+        expect(detailRequests).toEqual(['c2-p1-new']);
 
+        const newNoteKey = JSON.stringify(['xiaohongshu', 'note', 'c2-p1-new']);
         const savedNew = await db.xhsNote.findUnique({
-          where: { id: JSON.stringify(['xiaohongshu', 'note', 'c2-p1-new']) },
+          where: { id: newNoteKey },
         });
         expect(savedNew).not.toBeNull();
+        expect(savedNew?.publishTime).toBe(1700000000);
+        const savedMetrics = (
+          await readXhsMetrics(db as any, 'note', [newNoteKey])
+        ).get(newNoteKey);
+        expect(savedMetrics?.values).toEqual({
+          likes: 12,
+          collects: 0,
+          shares: 0,
+          comments: 3,
+        });
       } finally {
         runtime.onModuleDestroy();
         await db.$executeRawUnsafe('DELETE FROM xhs_refresh_batch_items');
@@ -653,6 +728,636 @@ describe('Xiaohongshu batch refresh, early stop and randomized cooldown', () => 
         await db.xhsNote.deleteMany();
         await db.xhsCreator.deleteMany();
       }
+    });
+
+    it('backfills older notes with publishTime=0 and skips normalized legacy empty-string snapshots', async () => {
+      const c1 = randomUUID();
+      const a1 = 'author-backfill-1';
+      await db.xhsCreator.create({
+        data: {
+          id: c1,
+          externalAuthorId: a1,
+          profileUrl: `https://www.xiaohongshu.com/user/profile/${a1}`,
+          displayName: 'Backfill Creator',
+          enabled: true,
+        },
+      });
+      const nComplete = JSON.stringify([
+        'xiaohongshu',
+        'note',
+        'bf-p1-complete',
+      ]);
+      const nLegacyEmpty = JSON.stringify([
+        'xiaohongshu',
+        'note',
+        'bf-p1-legacy-empty',
+      ]);
+      const nMissingMeta = JSON.stringify([
+        'xiaohongshu',
+        'note',
+        'bf-p2-missing',
+      ]);
+      await db.xhsNote.createMany({
+        data: [
+          {
+            id: nComplete,
+            creatorId: c1,
+            title: 'complete',
+            publishTime: 1700000100,
+            kind: 'image-text',
+            status: 'listed',
+          },
+          {
+            id: nLegacyEmpty,
+            creatorId: c1,
+            title: 'legacy empty string',
+            publishTime: 1700000050,
+            kind: 'image-text',
+            status: 'listed',
+          },
+          {
+            id: nMissingMeta,
+            creatorId: c1,
+            title: 'missing metadata',
+            publishTime: 0,
+            kind: 'image-text',
+            status: 'listed',
+          },
+        ],
+      });
+      await saveXhsMetrics(db as any, 'note', nComplete, {
+        values: { likes: 1, collects: 2, shares: 3, comments: 4 },
+        collectedAt: 1700000100000,
+        contract: XHS_ENGAGEMENT_CONTRACT,
+        evidence: 'source-only',
+      });
+      const legacySnapshot = {
+        values: { likes: 7, collects: null, shares: null, comments: 1 },
+        fieldDiagnostics: {
+          collects: {
+            field: 'collected_count',
+            present: true,
+            type: 'string',
+            result: 'invalid-format',
+            parsed: null,
+            displayShape: 'allowlisted',
+            formatShape: '',
+          },
+          shares: {
+            field: 'share_count',
+            present: true,
+            type: 'string',
+            result: 'invalid-format',
+            parsed: null,
+            displayShape: 'allowlisted',
+            formatShape: '',
+          },
+        },
+        collectedAt: 1700000050000,
+        contract: XHS_ENGAGEMENT_CONTRACT,
+        evidence: 'source-only',
+      };
+      await db.$executeRaw`INSERT INTO xhs_metric_snapshots(owner_kind,owner_id,document) VALUES('note',${nLegacyEmpty},${JSON.stringify(legacySnapshot)})`;
+      await db.$executeRaw`INSERT INTO xhs_request_budgets(id,request_limit,used,next_at,interval_ms) VALUES('xhs:source-total',100,0,0,0) ON CONFLICT(id) DO UPDATE SET request_limit=100,used=0,next_at=0,interval_ms=0`;
+
+      const listRequests: string[] = [];
+      const detailRequests: string[] = [];
+      const api = jest.fn(async (request: any) => {
+        const url = new URL(request.url);
+        if (url.pathname.endsWith('/user/otherinfo')) {
+          return {
+            status: 200,
+            url: request.url,
+            body: {
+              success: true,
+              code: 0,
+              data: { targetId: url.searchParams.get('target_user_id') },
+            },
+          };
+        }
+        if (url.pathname.endsWith('/api/sns/web/v1/feed')) {
+          const body =
+            typeof request.body === 'string'
+              ? JSON.parse(request.body)
+              : request.body;
+          const noteId = body?.source_note_id ?? '';
+          detailRequests.push(noteId);
+          return {
+            status: 200,
+            url: request.url,
+            body: {
+              success: true,
+              code: 0,
+              data: {
+                items: [
+                  {
+                    id: noteId,
+                    note_card: {
+                      note_id: noteId,
+                      type: 'normal',
+                      title: 'missing metadata updated',
+                      desc: 'desc',
+                      time: 1700000200000,
+                      user: { user_id: a1 },
+                      interact_info: {
+                        liked_count: '20',
+                        collected_count: '',
+                        share_count: '4',
+                        comment_count: '',
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        }
+        const cursor = url.searchParams.get('cursor') ?? '';
+        listRequests.push(cursor);
+        const page =
+          cursor === ''
+            ? {
+                notes: ['bf-p1-complete', 'bf-p1-legacy-empty'],
+                next: 'p2',
+              }
+            : { notes: ['bf-p2-missing'], next: '' };
+        return {
+          status: 200,
+          url: request.url,
+          body: {
+            success: true,
+            code: 0,
+            data: {
+              notes: page.notes.map((note_id) => ({
+                note_id,
+                display_title: note_id,
+                type: 'normal',
+                user: { user_id: a1 },
+                xsec_token: 'synthetic-token',
+              })),
+              has_more: Boolean(page.next),
+              cursor: page.next,
+            },
+          },
+        };
+      });
+
+      const runtime = new XhsSubscriptionRuntime({
+        enabled: () => true,
+        api,
+        requirePersistentRisk: true,
+        profileParser: (_raw, authorId) => ({
+          id: authorId,
+          name: authorId,
+          profileUrl: `https://www.xiaohongshu.com/user/profile/${authorId}`,
+        }),
+      });
+      runtime.bindRiskStore(new XhsSourceRiskStore(db as any));
+      bindXhsSourceTotalBudget(db as any, runtime);
+      bindXhsFullHistoryRuntime(db as any, runtime);
+      await runtime.connectSession({
+        a1: 'synthetic-a1',
+        webSession: 'synthetic-session',
+      });
+      const service: any = new XhsSubscriptionService(db as any, runtime);
+      const batches = new XiaohongshuBatches(db as any, service);
+
+      try {
+        const runBatch = async () => {
+          const batchId = randomUUID();
+          let current = await batches.create(batchId, [c1]);
+          for (let step = 0; step < 20 && current.state === 'running'; step++) {
+            current = await batches.advance(batchId);
+            const reserved = current.items.find(
+              (item) => item.state === 'reserved' && item.operationId,
+            );
+            if (reserved) {
+              for (let poll = 0; poll < 200; poll++) {
+                const t = await service.task({ taskId: reserved.operationId! });
+                if (!['queued', 'running'].includes(t.state) && !t.settling) {
+                  break;
+                }
+                await new Promise((r) => setTimeout(r, 10));
+              }
+            }
+          }
+          return current;
+        };
+
+        const first = await runBatch();
+        expect(first.state).toBe('complete');
+        expect(first.items[0].outcome).toMatchObject({
+          status: 'complete',
+          added: 0,
+          message: '补齐 1 篇数据',
+        });
+        expect(listRequests).toEqual(['', 'p2']);
+        expect(detailRequests).toEqual(['bf-p2-missing']);
+
+        const backfilledNote = await db.xhsNote.findUnique({
+          where: { id: nMissingMeta },
+        });
+        expect(backfilledNote?.publishTime).toBe(1700000200);
+        const metricsMap = await readXhsMetrics(db as any, 'note', [
+          nLegacyEmpty,
+          nMissingMeta,
+        ]);
+        expect(metricsMap.get(nMissingMeta)?.values).toEqual({
+          likes: 20,
+          collects: 0,
+          shares: 4,
+          comments: 0,
+        });
+        expect(metricsMap.get(nLegacyEmpty)?.values).toEqual({
+          likes: 7,
+          collects: 0,
+          shares: 0,
+          comments: 1,
+        });
+
+        // Second run: all notes are now complete, so it stops on page 1 with 0 detail requests.
+        listRequests.length = 0;
+        detailRequests.length = 0;
+        const second = await runBatch();
+        expect(second.state).toBe('complete');
+        expect(listRequests).toEqual(['']);
+        expect(detailRequests).toEqual([]);
+      } finally {
+        runtime.onModuleDestroy();
+        await db.$executeRawUnsafe('DELETE FROM xhs_refresh_batch_items');
+        await db.$executeRawUnsafe('DELETE FROM xhs_refresh_batches');
+        await db.$executeRawUnsafe('DELETE FROM xhs_refresh_jobs');
+        await db.$executeRawUnsafe('DELETE FROM xhs_subscription_tasks');
+        await db.$executeRawUnsafe('DELETE FROM xhs_metric_snapshots');
+        await db.$executeRawUnsafe('DELETE FROM xhs_request_budgets');
+        await db.xhsNote.deleteMany();
+        await db.xhsCreator.deleteMany();
+      }
+    });
+
+    it('settles isolated per-note detail parse failure as partial item and continues batch without pausing', async () => {
+      const c1 = randomUUID(),
+        c2 = randomUUID();
+      const a1 = 'author-partial-1',
+        a2 = 'author-partial-2';
+      await db.xhsCreator.createMany({
+        data: [
+          {
+            id: c1,
+            externalAuthorId: a1,
+            profileUrl: `https://www.xiaohongshu.com/user/profile/${a1}`,
+            displayName: 'Partial Creator 1',
+            enabled: true,
+          },
+          {
+            id: c2,
+            externalAuthorId: a2,
+            profileUrl: `https://www.xiaohongshu.com/user/profile/${a2}`,
+            displayName: 'Complete Creator 2',
+            enabled: true,
+          },
+        ],
+      });
+      await db.$executeRaw`INSERT INTO xhs_request_budgets(id,request_limit,used,next_at,interval_ms) VALUES('xhs:source-total',100,0,0,0) ON CONFLICT(id) DO UPDATE SET request_limit=100,used=0,next_at=0,interval_ms=0`;
+
+      const api = jest.fn(async (request: any) => {
+        const url = new URL(request.url);
+        if (url.pathname.endsWith('/user/otherinfo')) {
+          return {
+            status: 200,
+            url: request.url,
+            body: {
+              success: true,
+              code: 0,
+              data: { targetId: url.searchParams.get('target_user_id') },
+            },
+          };
+        }
+        if (url.pathname.endsWith('/api/sns/web/v1/feed')) {
+          const body =
+            typeof request.body === 'string'
+              ? JSON.parse(request.body)
+              : request.body;
+          const noteId = body?.source_note_id ?? '';
+          if (noteId === 'c1-bad-note') {
+            return {
+              status: 200,
+              url: request.url,
+              body: {
+                success: true,
+                code: 0,
+                data: {
+                  items: [
+                    {
+                      id: noteId,
+                      note_card: {
+                        note_id: noteId,
+                        type: 'unsupported-kind',
+                        user: { user_id: a1 },
+                      },
+                    },
+                  ],
+                },
+              },
+            };
+          }
+          return {
+            status: 200,
+            url: request.url,
+            body: {
+              success: true,
+              code: 0,
+              data: {
+                items: [
+                  {
+                    id: noteId,
+                    note_card: {
+                      note_id: noteId,
+                      type: 'normal',
+                      title: noteId,
+                      desc: 'ok',
+                      time: 1700000300000,
+                      user: { user_id: a2 },
+                      interact_info: {
+                        liked_count: '3',
+                        collected_count: '1',
+                        share_count: '',
+                        comment_count: '0',
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        }
+        const userId = url.searchParams.get('user_id') ?? '';
+        const noteId = userId === a1 ? 'c1-bad-note' : 'c2-good-note';
+        return {
+          status: 200,
+          url: request.url,
+          body: {
+            success: true,
+            code: 0,
+            data: {
+              notes: [
+                {
+                  note_id: noteId,
+                  display_title: noteId,
+                  type: 'normal',
+                  user: { user_id: userId },
+                  xsec_token: 'synthetic-token',
+                },
+              ],
+              has_more: false,
+              cursor: '',
+            },
+          },
+        };
+      });
+
+      const runtime = new XhsSubscriptionRuntime({
+        enabled: () => true,
+        api,
+        requirePersistentRisk: true,
+        profileParser: (_raw, authorId) => ({
+          id: authorId,
+          name: authorId,
+          profileUrl: `https://www.xiaohongshu.com/user/profile/${authorId}`,
+        }),
+      });
+      runtime.bindRiskStore(new XhsSourceRiskStore(db as any));
+      bindXhsSourceTotalBudget(db as any, runtime);
+      bindXhsFullHistoryRuntime(db as any, runtime);
+      await runtime.connectSession({
+        a1: 'synthetic-a1',
+        webSession: 'synthetic-session',
+      });
+      const service: any = new XhsSubscriptionService(db as any, runtime);
+      const batches = new XiaohongshuBatches(db as any, service);
+
+      try {
+        const batchId = randomUUID();
+        let current = await batches.create(batchId, [c1, c2]);
+        for (let step = 0; step < 20 && current.state === 'running'; step++) {
+          current = await batches.advance(batchId);
+          const reserved = current.items.find(
+            (item) => item.state === 'reserved' && item.operationId,
+          );
+          if (reserved) {
+            for (let poll = 0; poll < 200; poll++) {
+              const t = await service.task({ taskId: reserved.operationId! });
+              if (!['queued', 'running'].includes(t.state) && !t.settling) {
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 10));
+            }
+          }
+        }
+        expect(current.state).toBe('complete');
+        expect(current.items.map((i) => i.state)).toEqual([
+          'partial',
+          'complete',
+        ]);
+        expect(current.items[0].outcome).toMatchObject({
+          status: 'partial',
+          added: 1,
+          failureScope: 'article',
+          failedCount: 1,
+        });
+        expect(current.items[1].outcome).toMatchObject({
+          status: 'complete',
+          added: 1,
+        });
+      } finally {
+        runtime.onModuleDestroy();
+        await db.$executeRawUnsafe('DELETE FROM xhs_refresh_batch_items');
+        await db.$executeRawUnsafe('DELETE FROM xhs_refresh_batches');
+        await db.$executeRawUnsafe('DELETE FROM xhs_refresh_jobs');
+        await db.$executeRawUnsafe('DELETE FROM xhs_subscription_tasks');
+        await db.$executeRawUnsafe('DELETE FROM xhs_metric_snapshots');
+        await db.$executeRawUnsafe('DELETE FROM xhs_request_budgets');
+        await db.xhsNote.deleteMany();
+        await db.xhsCreator.deleteMany();
+      }
+    });
+
+    it('unblocks subsequent batches after stopping a mid-details metadata batch task', async () => {
+      const c1 = randomUUID(),
+        c2 = randomUUID();
+      const a1 = 'author-mid-stop-1',
+        a2 = 'author-mid-stop-2';
+      await db.xhsCreator.createMany({
+        data: [
+          {
+            id: c1,
+            displayName: 'Mid Stop 1',
+            profileUrl: `https://www.xiaohongshu.com/user/profile/${a1}`,
+            externalAuthorId: a1,
+            enabled: true,
+          },
+          {
+            id: c2,
+            displayName: 'Mid Stop 2',
+            profileUrl: `https://www.xiaohongshu.com/user/profile/${a2}`,
+            externalAuthorId: a2,
+            enabled: true,
+          },
+        ],
+      });
+      await db.$executeRaw`INSERT INTO xhs_request_budgets(id,request_limit,used,next_at,interval_ms) VALUES('xhs:source-total',100,0,0,0) ON CONFLICT(id) DO UPDATE SET request_limit=100,used=0,next_at=0,interval_ms=0`;
+
+      const api = jest.fn(async (request: any) => {
+        const url = new URL(request.url);
+        if (url.pathname.endsWith('/user/otherinfo')) {
+          return {
+            status: 200,
+            url: request.url,
+            body: {
+              success: true,
+              code: 0,
+              data: { targetId: url.searchParams.get('target_user_id') },
+            },
+          };
+        }
+        return {
+          status: 200,
+          url: request.url,
+          body: {
+            success: true,
+            code: 0,
+            data: { notes: [], has_more: false, cursor: '' },
+          },
+        };
+      });
+
+      const runtime = new XhsSubscriptionRuntime({
+        enabled: () => true,
+        api,
+        requirePersistentRisk: true,
+        profileParser: (_raw, authorId) => ({
+          id: authorId,
+          name: authorId,
+          profileUrl: `https://www.xiaohongshu.com/user/profile/${authorId}`,
+        }),
+      });
+      runtime.bindRiskStore(new XhsSourceRiskStore(db as any));
+      bindXhsSourceTotalBudget(db as any, runtime);
+      bindXhsFullHistoryRuntime(db as any, runtime);
+      await runtime.connectSession({
+        a1: 'synthetic-a1',
+        webSession: 'synthetic-session',
+      });
+      const service: any = new XhsSubscriptionService(db as any, runtime);
+      const batches = new XiaohongshuBatches(db as any, service);
+
+      try {
+        const batch1 = randomUUID();
+        const task1 = scheduledTaskId(`batch/${batch1}`, c1, 'basic');
+        const cancelledMidDetailsDoc = {
+          schedule: { round: `batch/${batch1}`, phase: 'basic' },
+          taskId: task1,
+          creatorId: c1,
+          kind: 'list',
+          collectDetails: true,
+          basicOnly: true,
+          metadataOnly: true,
+          collectionScope: 'all',
+          collectionStage: 'details',
+          reuseCompleteCache: true,
+          state: 'cancelled',
+          noteIds: [JSON.stringify(['xiaohongshu', 'note', 'n1'])],
+          items: {},
+          total: 1,
+          completed: 0,
+          skipped: 0,
+          failed: 0,
+          remaining: 1,
+          message: '任务已取消',
+          historyExcludedIds: [],
+        };
+        await db.$executeRaw`INSERT INTO xhs_refresh_batches(id,state,created_at) VALUES(${batch1},'running',${Date.now()})`;
+        await db.$executeRaw`INSERT INTO xhs_refresh_batch_items(batch_id,position,creator_id,operation_id,state) VALUES(${batch1},0,${c1},${task1},'reserved')`;
+        await db.$executeRaw`INSERT INTO xhs_refresh_batch_items(batch_id,position,creator_id,state) VALUES(${batch1},1,${c2},'queued')`;
+        await db.$executeRaw`INSERT INTO xhs_subscription_tasks(id,creator_id,state,document,updated_at) VALUES(${task1},${c1},'cancelled',${JSON.stringify(cancelledMidDetailsDoc)},${BigInt(Date.now())})`;
+
+        const stopped = await batches.stop(batch1);
+        expect(stopped.state).toBe('stopped');
+        expect(await readLegacyXhsSourceFence(db as any)).toEqual({
+          state: 'clear',
+        });
+
+        const batch2 = randomUUID();
+        let current = await batches.create(batch2, [c1, c2]);
+        for (let step = 0; step < 20 && current.state === 'running'; step++) {
+          current = await batches.advance(batch2);
+          const reserved = current.items.find(
+            (item) => item.state === 'reserved' && item.operationId,
+          );
+          if (reserved) {
+            for (let poll = 0; poll < 200; poll++) {
+              const t = await service.task({ taskId: reserved.operationId! });
+              if (!['queued', 'running'].includes(t.state) && !t.settling) {
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 10));
+            }
+          }
+        }
+        expect(current.state).toBe('complete');
+      } finally {
+        runtime.onModuleDestroy();
+        await db.$executeRawUnsafe('DELETE FROM xhs_refresh_batch_items');
+        await db.$executeRawUnsafe('DELETE FROM xhs_refresh_batches');
+        await db.$executeRawUnsafe('DELETE FROM xhs_refresh_jobs');
+        await db.$executeRawUnsafe('DELETE FROM xhs_subscription_tasks');
+        await db.$executeRawUnsafe('DELETE FROM xhs_metric_snapshots');
+        await db.$executeRawUnsafe('DELETE FROM xhs_request_budgets');
+        await db.xhsNote.deleteMany();
+        await db.xhsCreator.deleteMany();
+      }
+    });
+
+    it('parses interact_info empty strings as 0 while keeping xhsExactCount strict and missing fields null', () => {
+      const parsed = xhsNoteMetrics(
+        {
+          interact_info: {
+            liked_count: '5',
+            collected_count: '',
+            share_count: '',
+            comment_count: '2',
+          },
+        },
+        1700000000000,
+      );
+      expect(parsed.values).toEqual({
+        likes: 5,
+        collects: 0,
+        shares: 0,
+        comments: 2,
+      });
+      expect(parsed.fieldDiagnostics?.collects).toMatchObject({
+        present: true,
+        result: 'parsed',
+        parsed: 0,
+      });
+      expect(parsed.fieldDiagnostics?.shares).toMatchObject({
+        present: true,
+        result: 'parsed',
+        parsed: 0,
+      });
+
+      const missing = xhsNoteMetrics(
+        { interact_info: { liked_count: '5' } },
+        1700000000000,
+      );
+      expect(missing.values).toEqual({
+        likes: 5,
+        collects: null,
+        shares: null,
+        comments: null,
+      });
+      expect(xhsExactCount('')).toBeNull();
     });
   });
 });

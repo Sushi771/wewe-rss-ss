@@ -198,7 +198,13 @@ export async function readBatchHistoryReceipt(
     d.state !== 'partial' ||
     d.code !== 'XHS_SCHEDULE_HISTORY_REVIEW_REQUIRED' ||
     d.kind !== 'list' ||
-    (d.collectDetails !== undefined && d.collectDetails !== false) ||
+    (d.collectDetails !== undefined &&
+      d.collectDetails !== false &&
+      !(
+        d.collectDetails === true &&
+        d.basicOnly === true &&
+        d.metadataOnly === true
+      )) ||
     d.schedule?.round !== round ||
     d.schedule?.phase !== 'basic' ||
     Object.keys(d.schedule).length !== 2 ||

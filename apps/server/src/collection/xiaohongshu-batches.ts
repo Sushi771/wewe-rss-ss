@@ -414,7 +414,7 @@ export class XiaohongshuBatches {
     >`SELECT id FROM xhs_subscription_tasks WHERE id=${item.operation_id} AND creator_id=${item.creator_id}`;
     if (storedTask.length === 1) {
       try {
-        const task = await this.xhs.task({ taskId: item.operation_id });
+        const task = await this.xhs.batchTaskProgress(item.operation_id);
         if (
           task.creatorId !== item.creator_id ||
           task.taskId !== item.operation_id
@@ -422,11 +422,22 @@ export class XiaohongshuBatches {
           throw new Error('XHS_BATCH_CORRUPT');
         if (task.state === 'queued' || task.state === 'running')
           return this.status(id);
+        const added =
+          task.listedAdded ?? (task.collectDetails ? 0 : task.completed);
+        const metadataSynced = task.metadataSynced ?? 0;
+        const completeMessage =
+          task.collectDetails && task.metadataOnly && metadataSynced > 0
+            ? added > 0
+              ? `新增 ${added} 篇，补齐 ${metadataSynced} 篇数据`
+              : `补齐 ${metadataSynced} 篇数据`
+            : task.collectDetails
+              ? ''
+              : task.message;
         if (task.state === 'completed')
           receipt = {
             status: 'complete',
-            added: task.completed,
-            message: task.message,
+            added,
+            message: completeMessage,
           };
         else if (
           task.state === 'partial' &&
@@ -439,6 +450,23 @@ export class XiaohongshuBatches {
               item.creator_id,
               item.operation_id,
             )) ?? null;
+        else if (
+          task.state === 'partial' &&
+          task.remaining === 0 &&
+          task.failed > 0 &&
+          [
+            'XHS_DETAIL_PARSE_FAILED',
+            'XHS_DETAIL_INCOMPLETE',
+            'XHS_LOCAL_PRE_DISPATCH_FAILED',
+          ].includes(task.code ?? '')
+        )
+          receipt = {
+            status: 'partial',
+            added,
+            message: task.message || '部分笔记数据同步失败',
+            failureScope: 'article',
+            failedCount: task.failed,
+          };
       } catch {
         return this.status(id);
       }

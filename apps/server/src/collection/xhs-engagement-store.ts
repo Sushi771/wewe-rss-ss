@@ -7,6 +7,85 @@ import type {
 import type { XhsDiagnosedMetrics } from './xhs-engagement-contract';
 
 type Db = Pick<Prisma.TransactionClient, '$queryRaw' | '$executeRaw'>;
+const NOTE_METRIC_KEYS = ['likes', 'collects', 'shares', 'comments'] as const;
+
+/** Normalize historical interact_info empty-string ("") diagnostics to 0 on read/merge. */
+export function normalizeXhsNoteMetrics(
+  snapshot: XhsDiagnosedMetrics,
+): XhsDiagnosedMetrics {
+  const diagnostics = snapshot.fieldDiagnostics;
+  if (!diagnostics) return snapshot;
+  let changed = false;
+  const values = { ...snapshot.values };
+  const valueCollectedAt = snapshot.valueCollectedAt
+    ? { ...snapshot.valueCollectedAt }
+    : undefined;
+  let nextValueCollectedAt = valueCollectedAt;
+  const nextDiagnostics = { ...diagnostics };
+  for (const key of ['collects', 'shares'] as const) {
+    const diagnostic = diagnostics[key];
+    if (
+      values[key] == null &&
+      diagnostic &&
+      diagnostic.present === true &&
+      diagnostic.type === 'string' &&
+      diagnostic.formatShape === ''
+    ) {
+      changed = true;
+      values[key] = 0;
+      nextDiagnostics[key] = { ...diagnostic, result: 'parsed', parsed: 0 };
+      if (
+        Number.isSafeInteger(snapshot.collectedAt) &&
+        snapshot.collectedAt > 0
+      ) {
+        if (!nextValueCollectedAt) nextValueCollectedAt = {};
+        if (
+          !Number.isSafeInteger(nextValueCollectedAt[key]) ||
+          nextValueCollectedAt[key] <= 0
+        ) {
+          nextValueCollectedAt[key] = snapshot.collectedAt;
+        }
+      }
+    }
+  }
+  if (!changed) return snapshot;
+  return {
+    ...snapshot,
+    values,
+    fieldDiagnostics: nextDiagnostics,
+    ...(nextValueCollectedAt ? { valueCollectedAt: nextValueCollectedAt } : {}),
+  };
+}
+
+export function isCompleteNoteMetricSnapshot(
+  snapshot: XhsDiagnosedMetrics | null | undefined,
+): boolean {
+  if (!snapshot) return false;
+  const normalized = normalizeXhsNoteMetrics(snapshot);
+  if (
+    !Number.isSafeInteger(normalized.collectedAt) ||
+    normalized.collectedAt <= 0 ||
+    typeof normalized.contract !== 'string' ||
+    !normalized.contract ||
+    !['source-only', 'verified-response'].includes(normalized.evidence)
+  ) {
+    return false;
+  }
+  return NOTE_METRIC_KEYS.every((k) => {
+    const at =
+      normalized.valueCollectedAt &&
+      Object.prototype.hasOwnProperty.call(normalized.valueCollectedAt, k)
+        ? normalized.valueCollectedAt[k]
+        : normalized.collectedAt;
+    return (
+      Number.isSafeInteger(normalized.values?.[k]) &&
+      (normalized.values[k] as number) >= 0 &&
+      Number.isSafeInteger(at) &&
+      at > 0
+    );
+  });
+}
+
 export async function saveXhsMetrics(
   db: Db,
   kind: 'note' | 'creator',
@@ -38,8 +117,10 @@ export async function saveXhsMetrics(
     const rows = await db.$queryRaw<
       Array<{ document: string }>
     >`SELECT document FROM xhs_metric_snapshots WHERE owner_kind=${kind} AND owner_id=${owner}`;
-    const previous: XhsDiagnosedMetrics | undefined = rows.length
-      ? JSON.parse(rows[0].document)
+    const previous = rows.length
+      ? normalizeXhsNoteMetrics(
+          JSON.parse(rows[0].document) as XhsDiagnosedMetrics,
+        )
       : undefined;
     const values = { ...snapshot.values },
       valueCollectedAt: Record<string, number> = {};
@@ -84,7 +165,9 @@ export async function readXhsMetrics(
   }
   return new Map(
     rows.map((r) => {
-      const snapshot = JSON.parse(r.document) as XhsDiagnosedMetrics;
+      const parsed = JSON.parse(r.document) as XhsDiagnosedMetrics;
+      const snapshot =
+        kind === 'note' ? normalizeXhsNoteMetrics(parsed) : parsed;
       if (snapshot.fieldDiagnostics) {
         for (const key of ['collects', 'shares'] as const) {
           const diagnostic = snapshot.fieldDiagnostics[key];

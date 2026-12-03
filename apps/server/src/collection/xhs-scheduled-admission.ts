@@ -15,6 +15,8 @@ type Task = {
   historyExcludedIds?: string[];
   kind?: string;
   collectDetails?: boolean;
+  basicOnly?: boolean;
+  metadataOnly?: boolean;
 };
 type Tx = {
   $queryRaw<T>(strings: TemplateStringsArray, ...values: unknown[]): Promise<T>;
@@ -87,6 +89,16 @@ export async function admitScheduledXhs(
   const { round, creatorId, phase, task, now } = input,
     batch = input.batch ?? 0,
     taskId = scheduledTaskId(round, creatorId, phase, batch);
+  const isMetadataBatchTask = (candidateTask: {
+    kind?: string;
+    collectDetails?: boolean;
+    basicOnly?: boolean;
+    metadataOnly?: boolean;
+  }) =>
+    candidateTask.kind === 'list' &&
+    (!candidateTask.collectDetails ||
+      (candidateTask.basicOnly === true &&
+        candidateTask.metadataOnly === true));
   if (
     task.taskId !== taskId ||
     task.creatorId !== creatorId ||
@@ -98,8 +110,7 @@ export async function admitScheduledXhs(
     input.batchCandidate &&
     (!round.startsWith('batch/') ||
       phase !== 'basic' ||
-      task.kind !== 'list' ||
-      task.collectDetails)
+      !isMetadataBatchTask(task))
   )
     throw Error('XHS_SCHEDULE_TASK_INVALID');
   const existing = await tx.$queryRaw<
@@ -118,7 +129,7 @@ export async function admitScheduledXhs(
       existing[0].creator_id !== creatorId ||
       old.state !== existing[0].state ||
       old.taskId !== taskId ||
-      (input.batchCandidate && (old.kind !== 'list' || old.collectDetails)) ||
+      (input.batchCandidate && !isMetadataBatchTask(old)) ||
       old.creatorId !== creatorId ||
       old.schedule?.round !== round ||
       old.schedule?.phase !== phase ||

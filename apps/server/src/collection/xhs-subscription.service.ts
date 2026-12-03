@@ -83,7 +83,11 @@ function safeFailureKind(
   if (error instanceof SyntaxError) return 'SyntaxError';
   return error instanceof Error ? 'Error' : 'Other';
 }
-import { saveXhsMetrics } from './xhs-engagement-store';
+import {
+  isCompleteNoteMetricSnapshot,
+  readXhsMetrics,
+  saveXhsMetrics,
+} from './xhs-engagement-store';
 import { XHS_ENGAGEMENT_CONTRACT } from './xhs-engagement-contract';
 import { selectMissingBasic } from './xhs-missing-basic';
 import type { XhsMetricSnapshot, XhsSavedComment } from '@wewe-rss/shared';
@@ -282,6 +286,8 @@ type Task = XhsSubscriptionTask & {
   cursor?: string | null;
   cursorHistory?: (string | null)[];
   listedIds?: string[];
+  listedAdded?: number;
+  metadataSynced?: number;
   listFinished?: boolean;
   pageLimit?: number;
   collectDetails?: boolean;
@@ -1120,15 +1126,16 @@ export class XhsSubscriptionService implements OnModuleInit {
         undefined,
         undefined,
         batchItem ? undefined : 1,
-        false,
+        Boolean(batchItem),
+        batchItem ? 'all' : undefined,
         undefined,
         undefined,
-        undefined,
-        undefined,
-        undefined,
+        batchItem ? true : undefined,
+        batchItem ? true : undefined,
         undefined,
         { round: input.round, phase: 'basic' },
         batchItem,
+        batchItem ? true : undefined,
       );
     return !batchItem && this.source?.withScheduledReview
       ? this.source.withScheduledReview(
@@ -1667,6 +1674,8 @@ export class XhsSubscriptionService implements OnModuleInit {
       completed: checkpoint?.completed ?? 0,
       skipped: checkpoint?.skipped ?? 0,
       failed: 0,
+      listedAdded: checkpoint?.listedAdded ?? 0,
+      metadataSynced: checkpoint?.metadataSynced ?? 0,
       remaining: checkpoint
         ? checkpoint.total - checkpoint.completed - checkpoint.skipped
         : noteIds.length,
@@ -1683,7 +1692,7 @@ export class XhsSubscriptionService implements OnModuleInit {
         scheduled.phase !== 'basic' ||
         batchItem.creatorId !== creatorId ||
         kind !== 'list' ||
-        collectDetails)
+        (collectDetails && !(basicOnly && metadataOnly)))
     )
       return reject('XHS_TASK_STATE_CHANGED');
     if (
@@ -1862,6 +1871,17 @@ export class XhsSubscriptionService implements OnModuleInit {
     const t =
       this.uncertain.get(input.taskId) ?? (await this.loadTask(input.taskId));
     return this.view(t);
+  }
+  async batchTaskProgress(taskId: string) {
+    const view = await this.task({ taskId });
+    const t = this.uncertain.get(taskId) ?? (await this.loadTask(taskId));
+    return {
+      ...view,
+      listedAdded: t.listedAdded,
+      metadataSynced: t.metadataSynced,
+      collectDetails: Boolean(t.collectDetails),
+      metadataOnly: Boolean(t.metadataOnly),
+    };
   }
   async isBasicTask(input: { taskId: string; creatorId: string }) {
     const t = await this.loadTask(input.taskId);
@@ -2576,9 +2596,18 @@ export class XhsSubscriptionService implements OnModuleInit {
           );
         }
       }
-      if (t.kind === 'download' || t.collectionStage === 'details')
+      if (t.kind === 'download' || t.collectionStage === 'details') {
+        let dirtySkipped = false;
+        const flushSkipped = async () => {
+          if (!dirtySkipped) return;
+          dirtySkipped = false;
+          await this.persist(t);
+        };
         for (const id of t.noteIds) {
-          if (!active(t)) break;
+          if (!active(t)) {
+            await flushSkipped();
+            break;
+          }
           if (t.items[id] === 'completed' || t.items[id] === 'skipped')
             continue;
           if (
@@ -2586,6 +2615,7 @@ export class XhsSubscriptionService implements OnModuleInit {
             (t.historyExcludedIds?.includes(id) ||
               (await fullHistoryNoteExcluded(this.db, t.creatorId, id)))
           ) {
+            await flushSkipped();
             t.failed++;
             t.items[id] = 'failed';
             t.basicResults = { ...t.basicResults, [id]: 'missing' };
@@ -2623,6 +2653,7 @@ export class XhsSubscriptionService implements OnModuleInit {
                 !this.pending.has(prior) &&
                 !this.uncertain.has(prior)
               ) {
+                await flushSkipped();
                 t.failed++;
                 t.items[id] = 'failed';
                 if (t.basicOnly)
@@ -2659,30 +2690,7 @@ export class XhsSubscriptionService implements OnModuleInit {
                   snapshots.length === 1
                     ? JSON.parse(snapshots[0].document)
                     : null;
-                reusable =
-                  Number.isSafeInteger(snapshot?.collectedAt) &&
-                  snapshot.collectedAt > 0 &&
-                  typeof snapshot.contract === 'string' &&
-                  !!snapshot.contract &&
-                  ['source-only', 'verified-response'].includes(
-                    snapshot.evidence,
-                  ) &&
-                  ['likes', 'collects', 'shares', 'comments'].every((k) => {
-                    const at =
-                      snapshot.valueCollectedAt &&
-                      Object.prototype.hasOwnProperty.call(
-                        snapshot.valueCollectedAt,
-                        k,
-                      )
-                        ? snapshot.valueCollectedAt[k]
-                        : snapshot.collectedAt;
-                    return (
-                      Number.isSafeInteger(snapshot.values?.[k]) &&
-                      snapshot.values[k] >= 0 &&
-                      Number.isSafeInteger(at) &&
-                      at > 0
-                    );
-                  });
+                reusable = isCompleteNoteMetricSnapshot(snapshot);
               } catch {
                 /* incomplete evidence must be refreshed */
               }
@@ -2691,10 +2699,13 @@ export class XhsSubscriptionService implements OnModuleInit {
                 t.items[id] = 'completed';
                 t.completed++;
                 t.remaining = t.total - t.completed - t.skipped - t.failed;
-                await this.persist(t);
+                dirtySkipped = true;
+                if (t.completed % 25 === 0 || t.remaining === 0)
+                  await flushSkipped();
                 continue;
               }
             }
+            await flushSkipped();
             if (t.basicOnly && t.collectDetails) {
               if (
                 !this.source?.basicDetail &&
@@ -2967,8 +2978,12 @@ export class XhsSubscriptionService implements OnModuleInit {
                         },
                       });
                       await saveXhsMetrics(tx, 'note', id, note.metrics);
+                      const metadataSynced = t.basicOnly
+                        ? (t.metadataSynced ?? 0) + 1
+                        : t.metadataSynced;
                       await this.persistIn(tx, {
                         ...t,
+                        ...(t.basicOnly ? { metadataSynced } : {}),
                         ...(t.metadataOnly
                           ? {}
                           : {
@@ -3007,6 +3022,8 @@ export class XhsSubscriptionService implements OnModuleInit {
                   t.basicResults = { ...t.basicResults, [id]: basicResult };
                   t.items[id] = 'completed';
                   t.completed++;
+                  if (t.basicOnly)
+                    t.metadataSynced = (t.metadataSynced ?? 0) + 1;
                   t.remaining = t.total - t.completed - t.skipped - t.failed;
                 },
               );
@@ -3421,6 +3438,15 @@ export class XhsSubscriptionService implements OnModuleInit {
               t.message = '下载已停止，请检查连接或本地保存状态。';
             } else {
               // Per-note parse/detail/media failure: record this note as failed and continue.
+              if (
+                !t.code &&
+                [
+                  'XHS_DETAIL_PARSE_FAILED',
+                  'XHS_DETAIL_INCOMPLETE',
+                  'XHS_LOCAL_PRE_DISPATCH_FAILED',
+                ].includes(failureCode)
+              )
+                t.code = failureCode;
               t.remaining = t.total - t.completed - t.skipped - t.failed;
               await this.persist(t);
               continue;
@@ -3429,6 +3455,8 @@ export class XhsSubscriptionService implements OnModuleInit {
           t.remaining = t.total - t.completed - t.skipped - t.failed;
           await this.persist(t);
         }
+        await flushSkipped();
+      }
       if (
         active(t) &&
         !t.schedule &&
@@ -3804,6 +3832,37 @@ export class XhsSubscriptionService implements OnModuleInit {
       ? this.source.withCheckpointGroup(phase, authorId, noteId, work)
       : work();
   }
+  private async creatorHasIncompleteMetadata(
+    tx: Prisma.TransactionClient,
+    creatorId: string,
+    discoveredIds: Set<string>,
+  ): Promise<boolean> {
+    const existing = await tx.xhsNote.findMany({
+      where: { creatorId },
+      select: { id: true, publishTime: true, kind: true },
+    });
+    const pendingDiscovery = existing.filter(
+      (row) => !discoveredIds.has(row.id),
+    );
+    if (!pendingDiscovery.length) return false;
+    if (
+      pendingDiscovery.some(
+        (row) =>
+          !Number.isSafeInteger(row.publishTime) ||
+          row.publishTime <= 0 ||
+          (row.kind !== 'video' && row.kind !== 'image-text'),
+      )
+    )
+      return true;
+    const snapshots = await readXhsMetrics(
+      tx,
+      'note',
+      pendingDiscovery.map((row) => row.id),
+    );
+    return pendingDiscovery.some(
+      (row) => !isCompleteNoteMetricSnapshot(snapshots.get(row.id)),
+    );
+  }
   private async updateList(t: Task, creator: XhsCreator) {
     const seen = new Set(t.cursorHistory ?? []);
     const notes = new Set(t.listedIds ?? []);
@@ -3909,11 +3968,22 @@ export class XhsSubscriptionService implements OnModuleInit {
               }
               if (page.nextCursor !== null && !pageIds.size)
                 throw new XhsSubscriptionError('XHS_LIST_NO_PROGRESS');
+              const isBatchTask = Boolean(
+                t.schedule?.round.startsWith('batch/'),
+              );
               const stopOnKnownPage =
-                Boolean(t.schedule?.round.startsWith('batch/')) &&
-                !t.collectDetails;
-              const reachedKnownPage =
+                isBatchTask &&
+                (!t.collectDetails || Boolean(t.basicOnly && t.metadataOnly));
+              let reachedKnownPage =
                 stopOnKnownPage && pageIds.size > 0 && added === 0;
+              if (reachedKnownPage && t.collectDetails) {
+                const discoveredIds = new Set([...notes, ...pageIds]);
+                reachedKnownPage = !(await this.creatorHasIncompleteMetadata(
+                  tx,
+                  creator.id,
+                  discoveredIds,
+                ));
+              }
               const listFinished = page.nextCursor === null || reachedKnownPage;
               await tx.xhsCreator.update({
                 where: { id: creator.id },
@@ -3926,6 +3996,7 @@ export class XhsSubscriptionService implements OnModuleInit {
                 ...t,
                 total: t.total + pageIds.size,
                 completed: t.completed + added,
+                listedAdded: (t.listedAdded ?? 0) + added,
                 skipped: t.skipped + skipped,
                 remaining: 0,
                 cursor: page.nextCursor,

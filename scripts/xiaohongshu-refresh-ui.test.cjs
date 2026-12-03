@@ -502,4 +502,46 @@ test('batch progress helpers format active page, creator statuses and smooth pro
     batchProgressValue({ ...batch, state: 'paused' }, scanningTask),
     1,
   );
+
+  const detailsTask = {
+    state: 'running',
+    collectionStage: 'details',
+    collectionMode: 'metadata',
+    total: 20,
+    completed: 10,
+    skipped: 0,
+    failed: 0,
+    pagesScanned: 2,
+  };
+  assert.ok(Math.abs(batchProgressValue(batch, detailsTask) - 1.575) < 1e-9);
+  assert.equal(
+    formatBatchActiveStep(detailsTask),
+    '正在同步发布时间与互动数据 10/20 篇',
+  );
+  assert.equal(
+    formatBatchToolbarHint('博主二', detailsTask),
+    '博主二（数据 10/20）',
+  );
+  assert.equal(
+    formatBatchItemStatus({
+      ...batch.items[0],
+      outcome: { status: 'complete', added: 2, message: '新增 2 篇，补齐 5 篇数据' },
+    }),
+    '已完成（新增 2 篇，补齐 5 篇数据）',
+  );
+  assert.equal(
+    formatBatchItemStatus({
+      position: 0,
+      creatorId: 'creator-1',
+      operationId: 'op-partial',
+      state: 'partial',
+      outcome: {
+        status: 'partial',
+        added: 0,
+        failureScope: 'article',
+        failedCount: 2,
+      },
+    }),
+    '部分完成（失败 2 篇）',
+  );
 });

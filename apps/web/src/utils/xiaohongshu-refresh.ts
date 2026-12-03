@@ -258,10 +258,13 @@ export type BatchTaskSnapshot = {
     | 'blocked'
     | 'cancelled'
     | 'failed';
+  collectionStage?: 'listing' | 'details';
+  collectionMode?: 'metadata' | 'basic' | 'full';
   total: number;
   completed: number;
   skipped: number;
   failed: number;
+  remaining?: number;
   pagesScanned?: number;
   code?: string;
   message?: string;
@@ -283,6 +286,16 @@ export function batchProgressValue(
   if (activeTask.state === 'queued')
     return Math.min(batch.items.length, finished + 0.1);
   if (activeTask.state === 'running') {
+    if (activeTask.collectionStage === 'details') {
+      const done =
+        activeTask.total > 0
+          ? (activeTask.completed + activeTask.failed) / activeTask.total
+          : 0;
+      return Math.min(
+        batch.items.length,
+        finished + Math.min(0.95, 0.2 + 0.75 * Math.max(0, Math.min(1, done))),
+      );
+    }
     const pages = Math.max(0, activeTask.pagesScanned ?? 0);
     return Math.min(
       batch.items.length,
@@ -295,6 +308,12 @@ export function batchProgressValue(
 export function formatBatchActiveStep(task?: BatchTaskSnapshot | null): string {
   if (!task || task.state === 'queued') return '准备开始…';
   if (task.state === 'running') {
+    if (task.collectionStage === 'details') {
+      if (task.total > 0) {
+        return `正在同步发布时间与互动数据 ${task.completed}/${task.total} 篇${task.failed > 0 ? `，失败 ${task.failed} 篇` : ''}`;
+      }
+      return '正在同步发布时间与互动数据…';
+    }
     const pages = task.pagesScanned ?? 0;
     if (pages <= 0) return '正在同步博主资料与第 1 页…';
     return `已扫描第 ${pages} 页（共 ${task.total} 篇，新增 ${task.completed} 篇，已收录 ${task.skipped} 篇）`;
@@ -312,8 +331,12 @@ export function formatBatchToolbarHint(
   creatorName: string,
   task?: BatchTaskSnapshot | null,
 ): string {
-  if (!task || task.state === 'queued' || (task.pagesScanned ?? 0) <= 0)
-    return `${creatorName}（同步资料中）`;
+  if (!task || task.state === 'queued') return `${creatorName}（同步资料中）`;
+  if (task.collectionStage === 'details')
+    return task.total > 0
+      ? `${creatorName}（数据 ${task.completed}/${task.total}）`
+      : `${creatorName}（同步数据中）`;
+  if ((task.pagesScanned ?? 0) <= 0) return `${creatorName}（同步资料中）`;
   return `${creatorName}（第 ${task.pagesScanned} 页${task.completed > 0 ? ` · 新增 ${task.completed}` : ''}）`;
 }
 
@@ -334,10 +357,28 @@ export function formatBatchItemStatus(
     typeof outcome?.added === 'number' && Number.isFinite(outcome.added)
       ? outcome.added
       : undefined;
-  if (item.state === 'complete')
+  const message =
+    typeof outcome?.message === 'string' && outcome.message.trim()
+      ? outcome.message.trim()
+      : undefined;
+  if (item.state === 'complete') {
+    if (message) return `已完成（${message}）`;
     return added && added > 0
       ? `已完成（新增 ${added} 篇）`
       : '已完成（已是最新，无新增）';
+  }
+  const failedCount =
+    outcome?.failureScope === 'article' &&
+    typeof outcome?.failedCount === 'number' &&
+    Number.isFinite(outcome.failedCount) &&
+    outcome.failedCount > 0
+      ? outcome.failedCount
+      : undefined;
+  if (failedCount) {
+    return added && added > 0
+      ? `部分完成（新增 ${added} 篇，失败 ${failedCount} 篇）`
+      : `部分完成（失败 ${failedCount} 篇）`;
+  }
   return added && added > 0 ? `部分完成（新增 ${added} 篇）` : '部分完成';
 }
 
