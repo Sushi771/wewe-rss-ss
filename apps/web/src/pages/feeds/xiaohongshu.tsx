@@ -137,6 +137,20 @@ export default function Xiaohongshu() {
     retry: false,
     refetchOnWindowFocus: false,
   });
+  const capabilityCheckRef = useRef<Promise<boolean> | null>(null);
+  const ensureCanRefresh = async () => {
+    if (capability.data?.canRefresh) return true;
+    if (capabilityCheckRef.current) return capabilityCheckRef.current;
+    const pending = capability
+      .refetch()
+      .then((latest) => latest.data?.canRefresh === true)
+      .catch(() => false)
+      .finally(() => {
+        capabilityCheckRef.current = null;
+      });
+    capabilityCheckRef.current = pending;
+    return pending;
+  };
   const [creatorMetricFilter, setCreatorMetricFilter] = useState<
     Omit<XhsNumericFilterValue, 'metric'> & { metric?: XhsCreatorMetric }
   >({});
@@ -1095,7 +1109,7 @@ export default function Xiaohongshu() {
       }
     }
   };
-  const handleScopedUpdate = (scope: 'all' | 'selected') => {
+  const handleScopedUpdate = async (scope: 'all' | 'selected') => {
     if (!current || !current.enabled) {
       toast.warning('请先选择并启用博主');
       return;
@@ -1104,7 +1118,7 @@ export default function Xiaohongshu() {
       toast.info('该博主已有后台同步任务正在进行');
       return;
     }
-    if (!capability.data?.canRefresh) {
+    if (!(await ensureCanRefresh())) {
       toast.warning('请先在账号管理中检查小红书登录状态');
       return;
     }
@@ -1299,7 +1313,7 @@ export default function Xiaohongshu() {
   advanceCurrentBatchRef.current = advanceCurrentBatch;
   const handleRefreshAll = () =>
     runScoped(batchStartingRef, setBatchStarting, async () => {
-      if (!batchChecked || !capability.data?.canRefresh) return;
+      if (!batchChecked || !(await ensureCanRefresh())) return;
       stopRequested.current = false;
       if (
         batchRef.current &&
@@ -2288,8 +2302,15 @@ export default function Xiaohongshu() {
                     activeBatchRunning ||
                     !creators.data?.items.some((creator) => creator.enabled)
               }
-              onPress={() => {
-                if (!capability.data?.canRefresh) {
+              onPress={async () => {
+                if (
+                  current
+                    ? creatorMutatingRef.current || currentCreatorBusy
+                    : batchStartingRef.current || activeBatchRunning
+                ) {
+                  return;
+                }
+                if (!(await ensureCanRefresh())) {
                   toast.warning('请先在账号管理中检查小红书登录状态');
                   return;
                 }
@@ -2319,7 +2340,7 @@ export default function Xiaohongshu() {
                       await updateCreator(current.id, 'recent');
                     },
                   );
-                } else handleRefreshAll();
+                } else void handleRefreshAll();
               }}
             >
               {current ? '更新本号' : '更新全部'}

@@ -1576,10 +1576,13 @@ export class TrpcRouter {
           });
         return this.xhsSubscriptions!.resumeTask(input);
       }),
-    capability: this.trpcService.protectedProcedure.query(() => ({
-      ...this.xhs.capability(),
-      ...this.xhsSubscriptions?.capability(),
-    })),
+    capability: this.trpcService.protectedProcedure.query(async () => {
+      await this.xhsRuntime?.waitForStartupRestore();
+      return {
+        ...this.xhs.capability(),
+        ...this.xhsSubscriptions?.capability(),
+      };
+    }),
     list: this.trpcService.protectedProcedure
       .input(xhsCreatorFilterSchema.optional())
       .query(({ input }) => this.xhs.list(input)),

@@ -9,6 +9,16 @@ export interface XhsSessionVault {
   disconnect(): Promise<void>;
   replace?(cookies: XhsSessionCookies): Promise<void>;
   policy?(): Promise<{ autoRestore: boolean; needsReconnect: boolean }>;
+  inspect?(): Promise<{
+    stored: boolean;
+    autoRestore: boolean;
+    needsReconnect: boolean;
+  }>;
+  loadForAutoRestore?(): Promise<{
+    autoRestore: boolean;
+    needsReconnect: boolean;
+    cookies: XhsSessionCookies | null;
+  }>;
   configureRestore?(enabled: boolean): Promise<void>;
   markExpired?(): Promise<void>;
   clearNeedsReconnect?(): Promise<void>;
@@ -43,13 +53,12 @@ $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 $plain=$null;$encrypted=$null;$payload=$null;$inputText=$null;$created=$false;$target=$null;$temporary=$null
 try {
-  Add-Type -AssemblyName System.Security
   [Console]::InputEncoding=New-Object Text.UTF8Encoding($false)
   [Console]::OutputEncoding=New-Object Text.UTF8Encoding($false)
   $inputText=[Console]::In.ReadToEnd()
   if([Text.Encoding]::UTF8.GetByteCount($inputText) -gt 24000){throw 'input'}
   $request=$inputText|ConvertFrom-Json
-  if(@('status','store','replace','load','disconnect','policy','configureRestore','markExpired','clearNeedsReconnect') -notcontains $request.action){throw 'action'}
+  if(@('status','store','replace','load','disconnect','policy','inspect','autoRestore','configureRestore','markExpired','clearNeedsReconnect') -notcontains $request.action){throw 'action'}
   $target=[IO.Path]::GetFullPath([string]$request.path)
   if(![IO.Path]::IsPathRooted($target) -or [IO.Path]::GetFileName($target) -cne 'session.dpapi'){throw 'path'}
   $directory=[IO.Path]::GetDirectoryName($target)
@@ -95,7 +104,7 @@ try {
       if(!($request.autoRestore -is [bool])){throw 'policy'}
       $policy.autoRestore=$request.autoRestore
     }elseif($request.action -eq 'clearNeedsReconnect'){
-      if(!(Test-Path -LiteralPath $policyPath -PathType Leaf)){[Console]::Out.Write('{}');exit 0}
+      if(!(Test-Path -LiteralPath $policyPath -PathType Leaf) -or !$policy.needsReconnect){[Console]::Out.Write('{}');exit 0}
       $policy.needsReconnect=$false
     }else{
       if(!(Test-Path -LiteralPath $target -PathType Leaf)){[Console]::Out.Write('{}');exit 0}
@@ -111,17 +120,38 @@ try {
   if($request.action -eq 'status'){
     [Console]::Out.Write((@{stored=[bool](Test-Path -LiteralPath $target -PathType Leaf)}|ConvertTo-Json -Compress));exit 0
   }
+  if($request.action -eq 'inspect'){
+    [Console]::Out.Write((@{stored=[bool](Test-Path -LiteralPath $target -PathType Leaf);autoRestore=$policy.autoRestore;needsReconnect=$policy.needsReconnect}|ConvertTo-Json -Compress));exit 0
+  }
   if($request.action -eq 'disconnect'){
     if(Test-Path -LiteralPath $target){Remove-Item -LiteralPath $target -Force}
     if(Test-Path -LiteralPath $policyPath){Remove-Item -LiteralPath $policyPath -Force}
     [Console]::Out.Write('{}');exit 0
   }
   $entropy=[Text.Encoding]::UTF8.GetBytes('WeWe-RSS/xhs-subscription-session/v1')
+  function Unprotect-SessionPayload {
+    if(!(Test-Path -LiteralPath $target -PathType Leaf) -or (Get-Item -LiteralPath $target).Length -gt 32768){throw 'missing'}
+    Add-Type -AssemblyName System.Security
+    $script:encrypted=[IO.File]::ReadAllBytes($target)
+    $script:plain=[Security.Cryptography.ProtectedData]::Unprotect($script:encrypted,$entropy,[Security.Cryptography.DataProtectionScope]::CurrentUser)
+    $script:payload=([Text.Encoding]::UTF8.GetString($script:plain))|ConvertFrom-Json
+    if($script:payload.version -ne 1 -or $script:payload.binding -cne 'xhs-subscription'){throw 'binding'}
+    foreach($name in @('a1','web_session')){if(!($script:payload.cookies.$name -is [string]) -or !$script:payload.cookies.$name -or $script:payload.cookies.$name.Length -gt 8192 -or $script:payload.cookies.$name -match '[;\s\x00-\x1f\x7f]'){throw 'cookies'}}
+    return $script:payload
+  }
+  if($request.action -eq 'autoRestore'){
+    if(!$policy.autoRestore -or $policy.needsReconnect){
+      [Console]::Out.Write((@{autoRestore=$policy.autoRestore;needsReconnect=$policy.needsReconnect;restored=$false}|ConvertTo-Json -Compress));exit 0
+    }
+    $loaded=Unprotect-SessionPayload
+    [Console]::Out.Write((@{autoRestore=$policy.autoRestore;needsReconnect=$false;restored=$true;a1=$loaded.cookies.a1;web_session=$loaded.cookies.web_session}|ConvertTo-Json -Compress));exit 0
+  }
   if($request.action -eq 'store' -or $request.action -eq 'replace'){
     $payload=$request.payload
     if($payload.version -ne 1 -or $payload.binding -cne 'xhs-subscription'){throw 'binding'}
     foreach($name in @('a1','web_session')){if(!($payload.cookies.$name -is [string]) -or !$payload.cookies.$name -or $payload.cookies.$name.Length -gt 8192 -or $payload.cookies.$name -match '[;\s\x00-\x1f\x7f]'){throw 'cookies'}}
     Set-PrivateDirectory
+    Add-Type -AssemblyName System.Security
     $plain=[Text.Encoding]::UTF8.GetBytes(($payload|ConvertTo-Json -Depth 5 -Compress))
     $encrypted=[Security.Cryptography.ProtectedData]::Protect($plain,$entropy,[Security.Cryptography.DataProtectionScope]::CurrentUser)
     $temporary=[IO.Path]::Combine($directory,([Guid]::NewGuid().ToString('N')+'.dpapi.tmp'))
@@ -133,13 +163,8 @@ try {
     $created=$false
     [Console]::Out.Write('{}')
   } else {
-    if(!(Test-Path -LiteralPath $target -PathType Leaf) -or (Get-Item -LiteralPath $target).Length -gt 32768){throw 'missing'}
-    $encrypted=[IO.File]::ReadAllBytes($target)
-    $plain=[Security.Cryptography.ProtectedData]::Unprotect($encrypted,$entropy,[Security.Cryptography.DataProtectionScope]::CurrentUser)
-    $payload=([Text.Encoding]::UTF8.GetString($plain))|ConvertFrom-Json
-    if($payload.version -ne 1 -or $payload.binding -cne 'xhs-subscription'){throw 'binding'}
-    foreach($name in @('a1','web_session')){if(!($payload.cookies.$name -is [string]) -or !$payload.cookies.$name -or $payload.cookies.$name.Length -gt 8192 -or $payload.cookies.$name -match '[;\s\x00-\x1f\x7f]'){throw 'cookies'}}
-    [Console]::Out.Write((@{a1=$payload.cookies.a1;web_session=$payload.cookies.web_session}|ConvertTo-Json -Compress))
+    $loaded=Unprotect-SessionPayload
+    [Console]::Out.Write((@{a1=$loaded.cookies.a1;web_session=$loaded.cookies.web_session}|ConvertTo-Json -Compress))
   }
 } catch {
   if($created -and $target -and (Test-Path -LiteralPath $target)){Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue}
@@ -159,6 +184,8 @@ export type XhsVaultAction =
   | 'load'
   | 'disconnect'
   | 'policy'
+  | 'inspect'
+  | 'autoRestore'
   | 'configureRestore'
   | 'markExpired'
   | 'clearNeedsReconnect';
@@ -311,6 +338,63 @@ export class XhsDpapiSessionVault implements XhsSessionVault {
       autoRestore: result.autoRestore,
       needsReconnect: result.needsReconnect,
     };
+  }
+  async inspect() {
+    const result = (await this.call('inspect', this.file)) as {
+      stored?: unknown;
+      autoRestore?: unknown;
+      needsReconnect?: unknown;
+    };
+    if (
+      !result ||
+      typeof result.stored !== 'boolean' ||
+      typeof result.autoRestore !== 'boolean' ||
+      typeof result.needsReconnect !== 'boolean'
+    )
+      throw Error('XHS_VAULT_OPERATION_FAILED');
+    return {
+      stored: result.stored,
+      autoRestore: result.autoRestore,
+      needsReconnect: result.needsReconnect,
+    };
+  }
+  async loadForAutoRestore() {
+    const raw = (await this.call('autoRestore', this.file)) as {
+      autoRestore?: unknown;
+      needsReconnect?: unknown;
+      restored?: unknown;
+      a1?: unknown;
+      web_session?: unknown;
+    };
+    try {
+      if (
+        !raw ||
+        typeof raw.autoRestore !== 'boolean' ||
+        typeof raw.needsReconnect !== 'boolean' ||
+        typeof raw.restored !== 'boolean'
+      )
+        throw Error('XHS_VAULT_OPERATION_FAILED');
+      if (!raw.restored) {
+        return {
+          autoRestore: raw.autoRestore,
+          needsReconnect: raw.needsReconnect,
+          cookies: null,
+        };
+      }
+      return {
+        autoRestore: raw.autoRestore,
+        needsReconnect: raw.needsReconnect,
+        cookies: checkedXhsCookies({
+          a1: raw.a1,
+          web_session: raw.web_session,
+        }),
+      };
+    } finally {
+      if (raw && typeof raw === 'object') {
+        raw.a1 = '';
+        raw.web_session = '';
+      }
+    }
   }
   async configureRestore(enabled: boolean) {
     if (typeof enabled !== 'boolean') throw Error('XHS_VAULT_INPUT_INVALID');

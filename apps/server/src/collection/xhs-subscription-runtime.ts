@@ -1053,6 +1053,9 @@ export class XhsSubscriptionRuntime
     }
     return this.startupSessionRestore;
   }
+  async waitForStartupRestore() {
+    await this.startupSessionRestore;
+  }
   private async restoreOptedInSession() {
     if (this.riskStore) {
       try {
@@ -1061,7 +1064,56 @@ export class XhsSubscriptionRuntime
         // Best-effort startup recovery for stale pending/expired blocked risk state.
       }
     }
-    if (!this.enabled() || !this.options.vault?.policy) return;
+    if (!this.enabled()) return;
+    if (this.options.vault?.loadForAutoRestore) {
+      try {
+        await this.change(async () => {
+          if (this.destroyed || !this.enabled()) return;
+          const generation = this.generation;
+          let restored:
+            | {
+                autoRestore: boolean;
+                needsReconnect: boolean;
+                cookies: XhsSessionCookies | null;
+              }
+            | undefined;
+          try {
+            restored = await this.options.vault!.loadForAutoRestore!();
+            if (!restored.cookies) {
+              this.persistence = {
+                autoRestore: restored.autoRestore,
+                needsReconnect: restored.needsReconnect,
+                restoreFailed: false,
+              };
+              return;
+            }
+            const next = checkedXhsCookies(restored.cookies);
+            try {
+              await this.applyRestoredSession(
+                next,
+                {
+                  autoRestore: restored.autoRestore,
+                  needsReconnect: false,
+                },
+                generation,
+              );
+            } finally {
+              next.a1 = '';
+              next.web_session = '';
+            }
+          } finally {
+            if (restored?.cookies) {
+              restored.cookies.a1 = '';
+              restored.cookies.web_session = '';
+            }
+          }
+        });
+      } catch {
+        this.persistence.restoreFailed = true;
+      }
+      return;
+    }
+    if (!this.options.vault?.policy) return;
     try {
       const policy = await this.options.vault.policy();
       this.persistence = { ...policy, restoreFailed: false };
@@ -1910,7 +1962,9 @@ export class XhsSubscriptionRuntime
   }
   async connectionStatus() {
     await this.startupSessionRestore;
-    if (this.options.vault?.policy) {
+    const useInspect =
+      this.enabled() && typeof this.options.vault?.inspect === 'function';
+    if (!useInspect && this.options.vault?.policy) {
       try {
         this.persistence = {
           ...this.persistence,
@@ -1947,11 +2001,27 @@ export class XhsSubscriptionRuntime
     }
     if (!this.enabled()) return this.snapshot();
     if (this.options.vault) {
-      try {
-        this.stored = (await this.options.vault.status()).stored;
-      } catch {
-        this.stored = null;
-        return this.snapshot('XHS_VAULT_OPERATION_FAILED');
+      if (this.options.vault.inspect) {
+        try {
+          const inspected = await this.options.vault.inspect();
+          this.persistence = {
+            ...this.persistence,
+            autoRestore: inspected.autoRestore,
+            needsReconnect: inspected.needsReconnect,
+          };
+          this.stored = inspected.stored;
+        } catch {
+          this.persistence.restoreFailed = true;
+          this.stored = null;
+          return this.snapshot('XHS_VAULT_OPERATION_FAILED');
+        }
+      } else {
+        try {
+          this.stored = (await this.options.vault.status()).stored;
+        } catch {
+          this.stored = null;
+          return this.snapshot('XHS_VAULT_OPERATION_FAILED');
+        }
       }
     }
     return this.snapshot();
@@ -2064,6 +2134,42 @@ export class XhsSubscriptionRuntime
       }
     });
   }
+  private async applyRestoredSession(
+    next: XhsSessionCookies,
+    restoredPolicy: { autoRestore: boolean; needsReconnect: boolean },
+    generation: number,
+  ) {
+    if (this.destroyed || generation !== this.generation)
+      return failure('XHS_SESSION_CHANGED');
+    if (!this.enabled()) return failure('XHS_LIVE_ACCESS_DISABLED');
+    this.clearMemory();
+    this.cookies = { ...next };
+    this.stored = true;
+    this.persistence = {
+      autoRestore: restoredPolicy.autoRestore,
+      needsReconnect: false,
+      restoreFailed: false,
+    };
+    // Restoring previously saved cookies must never bypass persisted source risk cooldowns.
+    if (this.riskStore) {
+      try {
+        const persisted = await this.riskStore.read();
+        this.persistedRisk = persisted;
+        this.stopCode = persisted;
+      } catch {
+        this.stopCode ??= 'XHS_SOURCE_RISK_UNAVAILABLE';
+      }
+    }
+    this.restoredKnownSession = {
+      binding: createHash('sha256').update(randomUUID()).digest('hex'),
+      connectedAt: Date.now(),
+      restorePolicy: {
+        autoRestore: restoredPolicy.autoRestore,
+        needsReconnect: false,
+      },
+    };
+    return this.snapshot();
+  }
   async restoreSession() {
     if (this.destroyed) return failure('XHS_SESSION_CHANGED');
     if (!this.enabled()) return failure('XHS_LIVE_ACCESS_DISABLED');
@@ -2087,36 +2193,11 @@ export class XhsSubscriptionRuntime
         } catch {
           return failure('XHS_VAULT_OPERATION_FAILED');
         }
-        if (this.destroyed || generation !== this.generation)
-          return failure('XHS_SESSION_CHANGED');
-        if (!this.enabled()) return failure('XHS_LIVE_ACCESS_DISABLED');
-        this.clearMemory();
-        this.cookies = { ...next };
-        this.stored = true;
-        this.persistence = {
-          autoRestore: restoredPolicy.autoRestore,
-          needsReconnect: false,
-          restoreFailed: false,
-        };
-        // Restoring previously saved cookies must never bypass persisted source risk cooldowns.
-        if (this.riskStore) {
-          try {
-            const persisted = await this.riskStore.read();
-            this.persistedRisk = persisted;
-            this.stopCode = persisted;
-          } catch {
-            this.stopCode ??= 'XHS_SOURCE_RISK_UNAVAILABLE';
-          }
-        }
-        this.restoredKnownSession = {
-          binding: createHash('sha256').update(randomUUID()).digest('hex'),
-          connectedAt: Date.now(),
-          restorePolicy: {
-            autoRestore: restoredPolicy.autoRestore,
-            needsReconnect: false,
-          },
-        };
-        return this.snapshot();
+        return await this.applyRestoredSession(
+          next,
+          restoredPolicy,
+          generation,
+        );
       } finally {
         if (next) {
           next.a1 = '';
@@ -3156,8 +3237,13 @@ export function createLocalXhsSubscriptionRuntime() {
   const database = raw.startsWith('file:')
     ? decodeURIComponent(raw.slice(5).split('?')[0])
     : '';
-  if (process.platform === 'win32' && path.isAbsolute(database))
-    vault = new XhsDpapiSessionVault(path.dirname(database));
+  const resolvedDatabase = database
+    ? path.isAbsolute(database)
+      ? database
+      : path.resolve(process.cwd(), 'prisma', database)
+    : '';
+  if (process.platform === 'win32' && resolvedDatabase)
+    vault = new XhsDpapiSessionVault(path.dirname(resolvedDatabase));
   const runtime = new XhsSubscriptionRuntime({
     commentsEnabled: () => process.env.XHS_COMMENT_COLLECTION_ENABLED !== '0',
     enabled: () => {
@@ -3173,11 +3259,6 @@ export function createLocalXhsSubscriptionRuntime() {
     requirePersistentRisk: true,
     deferStartupRestore: true,
   });
-  if (database)
-    runtime.bindChannelDatabase(() =>
-      path.isAbsolute(database)
-        ? database
-        : path.resolve(process.cwd(), 'prisma', database),
-    );
+  if (resolvedDatabase) runtime.bindChannelDatabase(() => resolvedDatabase);
   return runtime;
 }

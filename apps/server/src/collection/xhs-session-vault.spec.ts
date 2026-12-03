@@ -53,6 +53,39 @@ describe('explicit CurrentUser DPAPI envelope (synthetic only)', () => {
       'XHS_VAULT_DIRECTORY_INVALID',
     );
   });
+  it('supports combined inspect and loadForAutoRestore calls and zeroes raw cookies', async () => {
+    const root = path.join(tmpdir(), 'synthetic-vault-combined');
+    const rawAuto = {
+      autoRestore: true,
+      needsReconnect: false,
+      restored: true,
+      a1: cookies.a1,
+      web_session: cookies.web_session,
+    };
+    const call = jest.fn(async (action: string) => {
+      if (action === 'inspect') {
+        return { stored: true, autoRestore: true, needsReconnect: false };
+      }
+      if (action === 'autoRestore') {
+        return rawAuto;
+      }
+      return {};
+    });
+    const vault = new XhsDpapiSessionVault(root, call);
+    expect(await vault.inspect()).toEqual({
+      stored: true,
+      autoRestore: true,
+      needsReconnect: false,
+    });
+    expect(await vault.loadForAutoRestore()).toEqual({
+      autoRestore: true,
+      needsReconnect: false,
+      cookies,
+    });
+    expect(rawAuto.a1).toBe('');
+    expect(rawAuto.web_session).toBe('');
+    expect(call).toHaveBeenCalledTimes(2);
+  });
   it('round trips only a newly created synthetic encrypted record under the current Windows account', async () => {
     if (process.platform !== 'win32') {
       await expect(callWindowsDpapi('status', 'synthetic')).rejects.toThrow(
@@ -94,6 +127,50 @@ describe('explicit CurrentUser DPAPI envelope (synthetic only)', () => {
     expect(await stage('LOAD_AFTER_REPLACE', () => vault.load())).toEqual(
       rotated,
     );
+    expect(await stage('INSPECT_STORED', () => vault.inspect())).toEqual({
+      stored: true,
+      autoRestore: false,
+      needsReconnect: false,
+    });
+    expect(
+      await stage('AUTO_RESTORE_DISABLED', () => vault.loadForAutoRestore()),
+    ).toEqual({
+      autoRestore: false,
+      needsReconnect: false,
+      cookies: null,
+    });
+    await stage('ENABLE_AUTO_RESTORE', () => vault.configureRestore(true));
+    expect(await stage('INSPECT_ENABLED', () => vault.inspect())).toEqual({
+      stored: true,
+      autoRestore: true,
+      needsReconnect: false,
+    });
+    expect(
+      await stage('AUTO_RESTORE_ENABLED', () => vault.loadForAutoRestore()),
+    ).toEqual({
+      autoRestore: true,
+      needsReconnect: false,
+      cookies: rotated,
+    });
+    await stage('MARK_EXPIRED', () => vault.markExpired());
+    expect(
+      await stage('AUTO_RESTORE_NEEDS_RECONNECT', () =>
+        vault.loadForAutoRestore(),
+      ),
+    ).toEqual({
+      autoRestore: true,
+      needsReconnect: true,
+      cookies: null,
+    });
+    await stage('CLEAR_NEEDS_RECONNECT', () => vault.clearNeedsReconnect());
+    await stage('CLEAR_NEEDS_RECONNECT_NOOP', () =>
+      vault.clearNeedsReconnect(),
+    );
+    expect(await stage('INSPECT_AFTER_CLEAR', () => vault.inspect())).toEqual({
+      stored: true,
+      autoRestore: true,
+      needsReconnect: false,
+    });
     await stage('DISCONNECT', () => vault.disconnect());
     expect(await stage('FINAL_STATUS', () => vault.status())).toEqual({
       stored: false,

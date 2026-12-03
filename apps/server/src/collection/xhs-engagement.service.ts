@@ -511,6 +511,7 @@ export class XhsEngagementService {
       return fail('XHS_SOURCE_UNAVAILABLE');
     const sourceComments = this.source.comments.bind(this.source);
     const authorId = creator.externalAuthorId;
+    await this.source.waitForStartupRestore?.();
     if (
       this.source.capability &&
       this.source.capability().canCollectComments !== true

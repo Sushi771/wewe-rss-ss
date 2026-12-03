@@ -166,6 +166,7 @@ export interface XhsSubscriptionSource {
     cursor: string,
     rootId?: string,
   ): Promise<{ comments: XhsSavedComment[]; nextCursor: string | null }>;
+  waitForStartupRestore?(): Promise<void>;
   capability?(): {
     sourceConfigured: boolean;
     canSubscribe: boolean;
@@ -511,6 +512,9 @@ export class XhsSubscriptionService implements OnModuleInit {
   }
   releaseWholeTarget(target: object) {
     this.wholeTargets.delete(target);
+  }
+  async waitForStartupRestore() {
+    await this.source?.waitForStartupRestore?.();
   }
   capability() {
     if (this.source?.capability) {

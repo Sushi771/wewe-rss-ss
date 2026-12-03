@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { getAuthCode } from '@web/utils/auth';
 import { privateOnlineMode, serverOriginUrl } from '@web/utils/env';
+import { trpc } from '@web/utils/trpc';
 import {
   savedSessionRequest,
   savedSessionStatus,
@@ -8,12 +9,19 @@ import {
 } from '@web/utils/xhs-saved-connection';
 
 export default function XhsSavedConnection() {
+  const utils = trpc.useUtils();
+  const invalidateCapabilityRef = useRef(() => {
+    void utils.xiaohongshu.capability.invalidate();
+  });
+  invalidateCapabilityRef.current = () => {
+    void utils.xiaohongshu.capability.invalidate();
+  };
   const [status, setStatus] = useState<SavedSessionStatus>();
   const [statusError, setStatusError] = useState(false);
   const [statusVersion, setStatusVersion] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 15000);
+    const timeout = setTimeout(() => controller.abort(), 25000);
     let current = true;
     setStatusError(false);
     void savedSessionStatus(
@@ -26,7 +34,12 @@ export default function XhsSavedConnection() {
       controller.signal,
     )
       .then((result) => {
-        if (current) setStatus(result);
+        if (current) {
+          setStatus(result);
+          if (result.sessionPresent) {
+            invalidateCapabilityRef.current();
+          }
+        }
       })
       .catch(() => {
         if (current) {
@@ -114,6 +127,7 @@ export default function XhsSavedConnection() {
         result.webSession = '';
       } else if (generation.current === version) {
         setStatusVersion((value) => value + 1);
+        invalidateCapabilityRef.current();
         setMessage(
           recovery === 'paused'
             ? '已保存凭证，但平台暂未确认恢复，请稍后重试。'
