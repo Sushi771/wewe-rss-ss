@@ -1389,7 +1389,7 @@ export class TrpcRouter {
                 .strict(),
             ]),
             totalLimit: z.number().int().min(1).max(100000).default(100000),
-            intervalMs: z.number().int().min(1000).max(60000).default(5000),
+            intervalMs: z.number().int().min(1000).max(60000).default(2000),
           })
           .strict(),
       )

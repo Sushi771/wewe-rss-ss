@@ -366,4 +366,140 @@ test('reservedBatchItem identifies running reserved task and forgetTerminalBatch
   };
   forgetTerminalBatch(storage, { id, state: 'cancelled', items: [] });
   assert.equal(saved, null);
+
+  let removeCalls = 0;
+  const clearedStorage = {
+    getItem: () => null,
+    removeItem: () => {
+      removeCalls++;
+    },
+    setItem: () => {},
+  };
+  forgetTerminalBatch(clearedStorage, { id, state: 'complete', items: [] });
+  assert.equal(removeCalls, 0);
+
+  const otherId = '44444444-4444-4444-8444-444444444444';
+  const mismatchStorage = {
+    getItem: () => otherId,
+    removeItem: () => {
+      removeCalls++;
+    },
+    setItem: () => {},
+  };
+  assert.throws(
+    () =>
+      forgetTerminalBatch(mismatchStorage, {
+        id,
+        state: 'complete',
+        items: [],
+      }),
+    /无法清除批次身份/,
+  );
+  assert.equal(removeCalls, 0);
+});
+
+test('batch progress helpers format active page, creator statuses and smooth progress', () => {
+  const {
+    batchCompletedCount,
+    batchProgressValue,
+    formatBatchActiveStep,
+    formatBatchItemStatus,
+    formatBatchToolbarHint,
+  } = moduleObject.exports;
+
+  const batch = {
+    id: '44444444-4444-4444-8444-444444444444',
+    state: 'running',
+    items: [
+      {
+        position: 0,
+        creatorId: 'c1',
+        operationId: 't1',
+        state: 'complete',
+        outcome: { status: 'complete', added: 0 },
+      },
+      {
+        position: 1,
+        creatorId: 'c2',
+        operationId: 't2',
+        state: 'reserved',
+        outcome: null,
+      },
+      {
+        position: 2,
+        creatorId: 'c3',
+        operationId: null,
+        state: 'queued',
+        outcome: null,
+      },
+      {
+        position: 3,
+        creatorId: 'c4',
+        operationId: null,
+        state: 'cancelled',
+        outcome: null,
+      },
+    ],
+  };
+
+  assert.equal(batchCompletedCount(batch), 1);
+
+  const queuedTask = {
+    state: 'queued',
+    total: 0,
+    completed: 0,
+    skipped: 0,
+    failed: 0,
+    pagesScanned: 0,
+  };
+  assert.equal(batchProgressValue(batch, queuedTask), 1.1);
+  assert.equal(formatBatchActiveStep(queuedTask), '准备开始…');
+  assert.equal(formatBatchToolbarHint('博主二', queuedTask), '博主二（同步资料中）');
+
+  const profileSyncTask = { ...queuedTask, state: 'running', pagesScanned: 0 };
+  assert.equal(batchProgressValue(batch, profileSyncTask), 1.2);
+  assert.equal(
+    formatBatchActiveStep(profileSyncTask),
+    '正在同步博主资料与第 1 页…',
+  );
+
+  const scanningTask = {
+    state: 'running',
+    total: 60,
+    completed: 3,
+    skipped: 57,
+    failed: 0,
+    pagesScanned: 2,
+  };
+  assert.ok(Math.abs(batchProgressValue(batch, scanningTask) - 1.6) < 1e-9);
+  assert.equal(
+    formatBatchActiveStep(scanningTask),
+    '已扫描第 2 页（共 60 篇，新增 3 篇，已收录 57 篇）',
+  );
+  assert.equal(
+    formatBatchToolbarHint('博主二', scanningTask),
+    '博主二（第 2 页 · 新增 3）',
+  );
+
+  assert.equal(
+    formatBatchItemStatus(batch.items[0]),
+    '已完成（已是最新，无新增）',
+  );
+  assert.equal(
+    formatBatchItemStatus({
+      ...batch.items[0],
+      outcome: { status: 'complete', added: 5 },
+    }),
+    '已完成（新增 5 篇）',
+  );
+  assert.equal(
+    formatBatchItemStatus(batch.items[1], scanningTask),
+    '已扫描第 2 页（共 60 篇，新增 3 篇，已收录 57 篇）',
+  );
+  assert.equal(formatBatchItemStatus(batch.items[2]), '排队中');
+  assert.equal(formatBatchItemStatus(batch.items[3]), '已取消');
+  assert.equal(
+    batchProgressValue({ ...batch, state: 'paused' }, scanningTask),
+    1,
+  );
 });

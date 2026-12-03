@@ -1123,7 +1123,7 @@ export class XhsSubscriptionService implements OnModuleInit {
         { round: input.round, phase: 'basic' },
         batchItem,
       );
-    return this.source?.withScheduledReview
+    return !batchItem && this.source?.withScheduledReview
       ? this.source.withScheduledReview(
           { ...input, authorId: creator.externalAuthorId!, phase: 'basic' },
           enqueue,
@@ -2075,6 +2075,9 @@ export class XhsSubscriptionService implements OnModuleInit {
       skipped: t.skipped,
       failed: t.failed,
       remaining: t.remaining,
+      ...(t.kind === 'list'
+        ? { pagesScanned: t.cursorHistory?.length ?? 0 }
+        : {}),
       snapshotsSaved: t.snapshotsSaved,
       mediaSummary,
       commentSummary: t.commentSummary,
@@ -3453,6 +3456,7 @@ export class XhsSubscriptionService implements OnModuleInit {
         if (
           t.state === 'completed' &&
           t.schedule?.phase === 'basic' &&
+          t.collectDetails &&
           t.historyExcludedIds?.length
         ) {
           t.state = 'partial';
@@ -3898,11 +3902,17 @@ export class XhsSubscriptionService implements OnModuleInit {
               }
               if (page.nextCursor !== null && !pageIds.size)
                 throw new XhsSubscriptionError('XHS_LIST_NO_PROGRESS');
+              const stopOnKnownPage =
+                Boolean(t.schedule?.round.startsWith('batch/')) &&
+                !t.collectDetails;
+              const reachedKnownPage =
+                stopOnKnownPage && pageIds.size > 0 && added === 0;
+              const listFinished = page.nextCursor === null || reachedKnownPage;
               await tx.xhsCreator.update({
                 where: { id: creator.id },
                 data: {
                   lastCheckedAt: Math.floor(Date.now() / 1000),
-                  lastStatus: page.nextCursor ? 'partial' : 'listed',
+                  lastStatus: listFinished ? 'listed' : 'partial',
                 },
               });
               const checkpoint: Task = {
@@ -3914,7 +3924,7 @@ export class XhsSubscriptionService implements OnModuleInit {
                 cursor: page.nextCursor,
                 cursorHistory: [...seen, cursor],
                 listedIds: [...notes, ...pageIds],
-                listFinished: page.nextCursor === null,
+                listFinished,
                 selectionComplete:
                   t.collectDetails &&
                   (t.collectionScope === 'recent'

@@ -462,6 +462,12 @@ export class XiaohongshuBatches {
         Item[]
       >`SELECT position,creator_id,operation_id,state,outcome FROM xhs_refresh_batch_items WHERE batch_id=${id} AND position=${item.position}`;
       if (
+        current.length === 1 &&
+        current[0].operation_id === item.operation_id &&
+        ['complete', 'partial'].includes(current[0].state)
+      )
+        return;
+      if (
         current.length !== 1 ||
         current[0].state !== 'reserved' ||
         current[0].operation_id !== item.operation_id

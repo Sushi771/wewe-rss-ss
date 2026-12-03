@@ -297,7 +297,11 @@ export async function admitScheduledXhs(
     fences.some((f) => unresolved.has(f.id))
   )
     reason = 'XHS_SCHEDULE_SOURCE_BLOCKED';
-  else if (!reviewed && history.profilePendingCreators.includes(creatorId))
+  else if (
+    !reviewed &&
+    !input.batchCandidate &&
+    history.profilePendingCreators.includes(creatorId)
+  )
     reason = 'XHS_SCHEDULE_HISTORY_PROFILE_REVIEW_REQUIRED';
   else if (jobs.length || tasks.length)
     return { kind: 'deferred', taskId, reason: 'XHS_SCHEDULE_TASK_ACTIVE' };

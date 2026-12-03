@@ -91,8 +91,13 @@ import { failureMessage } from '@web/utils/operation-message';
 import { localDownloadJson } from '@web/utils/local-download-api';
 import {
   advancePersistentBatch,
+  batchCompletedCount,
+  batchProgressValue,
   createPersistentBatch,
   forgetTerminalBatch,
+  formatBatchActiveStep,
+  formatBatchItemStatus,
+  formatBatchToolbarHint,
   inspectPersistentBatch,
   type PersistentCreatorBatch,
   parsePersistentCreatorBatch,
@@ -264,6 +269,13 @@ export default function Xiaohongshu() {
   const [stopping, setStopping] = useState(false);
   const [batch, setBatch] = useState<PersistentCreatorBatch | null>(null);
   const [batchChecked, setBatchChecked] = useState(false);
+  const [activeBatchTask, setActiveBatchTask] = useState<{
+    batchId: string;
+    creatorId: string;
+    taskId: string;
+    task: SubscriptionTask;
+  } | null>(null);
+  const [batchProgressOpen, setBatchProgressOpen] = useState(true);
   const batchRef = useRef<PersistentCreatorBatch | null>(null);
   const [adding, setAdding] = useState(false);
   const [batchOpen, setBatchOpen] = useState(false);
@@ -675,9 +687,30 @@ export default function Xiaohongshu() {
     ? `${activeReservedBatchItem.batchId}:${activeReservedBatchItem.position}:${activeReservedBatchItem.operationId}`
     : '';
   useEffect(() => {
-    if (!activeReservedBatchKey) return;
+    if (!activeReservedBatchKey) {
+      setActiveBatchTask(null);
+      return;
+    }
     const reserved = reservedBatchItem(batchRef.current);
-    if (!reserved) return;
+    if (!reserved) {
+      setActiveBatchTask(null);
+      return;
+    }
+    setActiveBatchTask({
+      batchId: reserved.batchId,
+      creatorId: reserved.creatorId,
+      taskId: reserved.operationId,
+      task: {
+        kind: 'list',
+        state: 'queued',
+        total: 0,
+        completed: 0,
+        skipped: 0,
+        failed: 0,
+        remaining: 0,
+        pagesScanned: 0,
+      },
+    });
     const controller = new AbortController();
     let lastInvalidateAt = 0;
     let lastCompleted = -1;
@@ -686,6 +719,12 @@ export default function Xiaohongshu() {
       query: (input) => taskApiRef.current.subscriptionApi.task.query(input),
       signal: controller.signal,
       onTask: (next) => {
+        setActiveBatchTask({
+          batchId: reserved.batchId,
+          creatorId: reserved.creatorId,
+          taskId: reserved.operationId,
+          task: next,
+        });
         const now = Date.now();
         if (
           !taskFinished(next) &&
@@ -724,6 +763,14 @@ export default function Xiaohongshu() {
   const creatorNameOf = (id: string) =>
     creatorsListRef.current.find((item) => item.id === id)?.displayName ||
     '博主';
+  const currentBatchTask =
+    batch &&
+    activeReservedBatchItem &&
+    activeBatchTask &&
+    activeBatchTask.batchId === batch.id &&
+    activeBatchTask.taskId === activeReservedBatchItem.operationId
+      ? activeBatchTask.task
+      : null;
   useEffect(() => {
     const watchers = watchersRef.current;
     const activeMap = new Map<string, CreatorTaskEntry>();
@@ -1144,7 +1191,7 @@ export default function Xiaohongshu() {
       await Promise.all([
         utils.xiaohongshu.list.invalidate(),
         utils.xiaohongshu.notes.invalidate(),
-      ]);
+      ]).catch(() => undefined);
       if (['complete', 'stopped', 'cancelled'].includes(currentBatch.state)) {
         forgetTerminalBatch(window.localStorage, currentBatch);
         rememberBatch(null);
@@ -1977,6 +2024,96 @@ export default function Xiaohongshu() {
             )}
           </SubscriptionProgress>
         )}
+        {batch && ['running', 'paused'].includes(batch.state) && (
+          <SubscriptionProgress
+            ariaLabel="小红书全部更新进度"
+            value={batchProgressValue(batch, currentBatchTask)}
+            total={batch.items.length}
+            progressLabel="全部更新进度"
+            label={
+              batch.state === 'paused'
+                ? `全部更新已暂停（已完成 ${batchCompletedCount(batch)}/${batch.items.length} 位博主）`
+                : activeReservedBatchItem
+                  ? `全部更新中（已完成 ${batchCompletedCount(batch)}/${batch.items.length} 位博主）· 正在更新：${creatorNameOf(activeReservedBatchItem.creatorId)} · ${formatBatchActiveStep(currentBatchTask)}`
+                  : `全部更新中（已完成 ${batchCompletedCount(batch)}/${batch.items.length} 位博主）`
+            }
+            open={batchProgressOpen}
+            onOpenChange={setBatchProgressOpen}
+            summary={batchProgressOpen ? '收起进度' : '查看进度'}
+            actions={
+              <>
+                {activeReservedBatchItem &&
+                  activeReservedBatchItem.creatorId !== creatorId && (
+                    <Button
+                      size="sm"
+                      variant="light"
+                      onPress={() =>
+                        selectCreator(activeReservedBatchItem.creatorId)
+                      }
+                    >
+                      查看该博主
+                    </Button>
+                  )}
+                {(batch.state === 'paused' ||
+                  (!activeReservedBatchItem && !batchAdvancing)) && (
+                  <Button
+                    size="sm"
+                    color="primary"
+                    variant="flat"
+                    isDisabled={stopping || batchAdvancing}
+                    onPress={() => {
+                      stopRequested.current = false;
+                      void advanceCurrentBatch(batch).catch((cause) => {
+                        toast.error(
+                          failureMessage(cause, '继续全部更新失败，请重试。'),
+                        );
+                      });
+                    }}
+                  >
+                    继续更新
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  color="warning"
+                  variant="flat"
+                  isDisabled={stopping}
+                  onPress={handleStopRefresh}
+                >
+                  {stopping ? '正在停止…' : '停止更新'}
+                </Button>
+              </>
+            }
+          >
+            <p className="py-1 text-xs text-neutral-500">
+              更新方式：只查新笔记（整页均为已收录时自动停止）· 请求间隔：2–3
+              秒随机
+            </p>
+            <ul className="space-y-1 py-1">
+              {batch.items.map((item) => {
+                const isActive =
+                  item.state === 'reserved' &&
+                  item.operationId === activeReservedBatchItem?.operationId;
+                return (
+                  <li
+                    key={`${item.position}-${item.creatorId}`}
+                    className={`flex flex-wrap items-center justify-between gap-2 text-xs ${isActive ? 'font-medium text-neutral-900 dark:text-neutral-100' : 'text-neutral-600 dark:text-neutral-400'}`}
+                  >
+                    <span className="truncate">
+                      {item.position + 1}. {creatorNameOf(item.creatorId)}
+                    </span>
+                    <span className="shrink-0">
+                      {formatBatchItemStatus(
+                        item,
+                        isActive ? currentBatchTask : null,
+                      )}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          </SubscriptionProgress>
+        )}
         <SubscriptionToolbar>
           <div className="flex min-w-0 basis-full flex-wrap items-center gap-x-3 gap-y-1 sm:flex-1 sm:basis-0">
             <h1 className="truncate text-[15px] font-semibold">
@@ -1990,12 +2127,10 @@ export default function Xiaohongshu() {
               <>
                 <span className="text-default-500 text-xs">
                   {batch.state === 'paused' ? '已暂停 ' : '更新中 '}
-                  {
-                    batch.items.filter((item) =>
-                      ['complete', 'partial'].includes(item.state),
-                    ).length
-                  }
-                  /{batch.items.length}
+                  {batchCompletedCount(batch)}/{batch.items.length}
+                  {batch.state === 'running' && activeReservedBatchItem
+                    ? ` · ${formatBatchToolbarHint(creatorNameOf(activeReservedBatchItem.creatorId), currentBatchTask)}`
+                    : ''}
                 </span>
                 {(batch.state === 'paused' ||
                   (!activeReservedBatchItem && !batchAdvancing)) && (

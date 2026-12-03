@@ -53,6 +53,7 @@ export type XhsSubscriptionTask = {
   skipped: number;
   failed: number;
   remaining: number;
+  pagesScanned?: number;
   archiveConflicts?: number;
   commentCollection?: {
     round: string;

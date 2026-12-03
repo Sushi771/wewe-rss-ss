@@ -1,5 +1,8 @@
 import { XhsScheduledService } from '../collection/xhs-scheduled.service';
-import { bindXhsSourceTotalBudget } from '../collection/xhs-source-request-policy';
+import {
+  bindXhsFullHistoryRuntime,
+  bindXhsSourceTotalBudget,
+} from '../collection/xhs-source-request-policy';
 import { XhsSourceRiskStore } from '../collection/xhs-source-risk-store';
 import { XhsLimitedRecoveryStore } from '../collection/xhs-limited-recovery-store';
 import { XhsBatchSubscriptionService } from '../collection/xhs-batch-subscription.service';
@@ -40,6 +43,7 @@ import {
         runtime.bindRiskStore(new XhsSourceRiskStore(db));
         runtime.bindLimitedRecoveryStore(new XhsLimitedRecoveryStore(db));
         bindXhsSourceTotalBudget(db, runtime);
+        bindXhsFullHistoryRuntime(db, runtime);
         return runtime;
       },
     },

@@ -19,7 +19,7 @@ import {
 } from './xhs-task-source-fence';
 import { RedbookPauseError } from './redbook-client';
 import { XhsMediaError } from './xhs-media-error';
-import { randomUUID } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import {
   xhsOriginalLinkCodes,
   type XhsOriginalLinkCode,
@@ -52,6 +52,34 @@ import {
 } from './xhs-whole-source-fence';
 const SOURCE_TOTAL = 'xhs:source-total';
 const DISPATCH_PREFIX = 'xhs:dispatch-pending:';
+export const XHS_DEFAULT_INTERVAL_MIN_MS = 2000;
+export const XHS_DEFAULT_INTERVAL_MAX_MS = 3000;
+const LEGACY_DEFAULT_INTERVALS_MS = new Set([5000, 10000]);
+
+export function nextXhsSourceCooldownMs(
+  baseIntervalMs: number,
+  random?: () => number,
+): number {
+  if (!Number.isFinite(baseIntervalMs) || baseIntervalMs <= 0) return 0;
+  if (
+    baseIntervalMs === XHS_DEFAULT_INTERVAL_MIN_MS ||
+    LEGACY_DEFAULT_INTERVALS_MS.has(baseIntervalMs)
+  ) {
+    if (random) {
+      const span = XHS_DEFAULT_INTERVAL_MAX_MS - XHS_DEFAULT_INTERVAL_MIN_MS;
+      return Math.min(
+        XHS_DEFAULT_INTERVAL_MAX_MS,
+        XHS_DEFAULT_INTERVAL_MIN_MS +
+          Math.floor(Math.max(0, random()) * (span + 1)),
+      );
+    }
+    return randomInt(
+      XHS_DEFAULT_INTERVAL_MIN_MS,
+      XHS_DEFAULT_INTERVAL_MAX_MS + 1,
+    );
+  }
+  return Math.min(60000, Math.round(baseIntervalMs));
+}
 class AdmissionUnavailable extends Error {}
 export type SourceTransactionDiagnostic = {
   transactionStage:
@@ -189,7 +217,7 @@ export async function readXhsSourceBudget(
           used: 0,
           remaining: 100000,
           nextAt: 0,
-          intervalMs: 5000,
+          intervalMs: XHS_DEFAULT_INTERVAL_MIN_MS,
           scopeUsed: 0,
           limitEnforced: false,
         };
@@ -242,7 +270,7 @@ async function ensureSourceCounter(db: PrismaService) {
   if (await new XhsSqliteBudgetStore(db).read(SOURCE_TOTAL)) return;
   await write(db, async (tx) => {
     await tx.$executeRaw`INSERT INTO xhs_request_budgets(id,request_limit,interval_ms)
-      VALUES(${SOURCE_TOTAL},100000,5000) ON CONFLICT(id) DO NOTHING`;
+      VALUES(${SOURCE_TOTAL},100000,${XHS_DEFAULT_INTERVAL_MIN_MS}) ON CONFLICT(id) DO NOTHING`;
   });
 }
 // Count admission is durable before transport; next_at describes actual dispatch,
@@ -429,9 +457,10 @@ async function dispatchSource<T>(
         started = true;
         if (group) group.started = true;
         const dispatchedAt = Date.now();
+        const cooldownMs = nextXhsSourceCooldownMs(Number(rows[0].interval_ms));
         void response.catch(() => {});
         await tx.$executeRaw`UPDATE xhs_request_budgets
-          SET next_at=${BigInt(dispatchedAt + Number(rows[0].interval_ms))}
+          SET next_at=${BigInt(dispatchedAt + cooldownMs)}
           WHERE id=${SOURCE_TOTAL}`;
         if (!group)
           await tx.$executeRaw`DELETE FROM xhs_request_budgets WHERE id=${marker}`;
@@ -609,6 +638,18 @@ export function bindXhsSourceTotalBudget(
     },
     (operation, ready, group, charge, scoped) =>
       dispatchSource(db, runtime, operation, ready, group, charge, scoped),
+  );
+}
+export function bindXhsFullHistoryRuntime(
+  db: PrismaService,
+  runtime: XhsSubscriptionRuntime,
+) {
+  runtime.bindFullHistoryWriter((work) =>
+    write(db, (tx) => work(tx), 2_000_000),
+  );
+  runtime.bindFullHistoryReader((work) => db.$transaction((tx) => work(tx)));
+  runtime.bindFullHistoryLegacyGuard((candidate) =>
+    assertLegacyXhsSourceReady(db, candidate),
   );
 }
 async function withPolicy<T>(

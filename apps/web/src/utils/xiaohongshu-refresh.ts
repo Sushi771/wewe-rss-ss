@@ -226,7 +226,9 @@ export function forgetTerminalBatch(
   if (!['complete', 'stopped', 'cancelled'].includes(batch.state))
     throw new Error('批次尚未结束，不能清除身份。');
   try {
-    if (storage.getItem(batchKey) !== batch.id) throw new Error();
+    const saved = storage.getItem(batchKey);
+    if (saved === null) return;
+    if (saved !== batch.id) throw new Error();
     storage.removeItem(batchKey);
   } catch {
     throw new Error('无法清除批次身份，已停止。');
@@ -245,6 +247,98 @@ export function reservedBatchItem(batch: PersistentCreatorBatch | null) {
     creatorId: item.creatorId,
     operationId: item.operationId,
   };
+}
+
+export type BatchTaskSnapshot = {
+  state:
+    | 'queued'
+    | 'running'
+    | 'completed'
+    | 'partial'
+    | 'blocked'
+    | 'cancelled'
+    | 'failed';
+  total: number;
+  completed: number;
+  skipped: number;
+  failed: number;
+  pagesScanned?: number;
+  code?: string;
+  message?: string;
+};
+
+export function batchCompletedCount(batch: PersistentCreatorBatch): number {
+  return batch.items.filter((item) =>
+    ['complete', 'partial'].includes(item.state),
+  ).length;
+}
+
+export function batchProgressValue(
+  batch: PersistentCreatorBatch,
+  activeTask?: BatchTaskSnapshot | null,
+): number {
+  const finished = batchCompletedCount(batch);
+  if (batch.state !== 'running' || !reservedBatchItem(batch) || !activeTask)
+    return finished;
+  if (activeTask.state === 'queued')
+    return Math.min(batch.items.length, finished + 0.1);
+  if (activeTask.state === 'running') {
+    const pages = Math.max(0, activeTask.pagesScanned ?? 0);
+    return Math.min(
+      batch.items.length,
+      finished + Math.min(0.85, 0.2 + pages * 0.2),
+    );
+  }
+  return finished;
+}
+
+export function formatBatchActiveStep(task?: BatchTaskSnapshot | null): string {
+  if (!task || task.state === 'queued') return '准备开始…';
+  if (task.state === 'running') {
+    const pages = task.pagesScanned ?? 0;
+    if (pages <= 0) return '正在同步博主资料与第 1 页…';
+    return `已扫描第 ${pages} 页（共 ${task.total} 篇，新增 ${task.completed} 篇，已收录 ${task.skipped} 篇）`;
+  }
+  if (task.state === 'completed')
+    return task.completed > 0
+      ? `已完成（新增 ${task.completed} 篇）`
+      : '已是最新，无新增';
+  if (task.state === 'partial') return '部分完成';
+  if (task.state === 'cancelled') return '已取消';
+  return '已暂停，请检查登录或网络状态';
+}
+
+export function formatBatchToolbarHint(
+  creatorName: string,
+  task?: BatchTaskSnapshot | null,
+): string {
+  if (!task || task.state === 'queued' || (task.pagesScanned ?? 0) <= 0)
+    return `${creatorName}（同步资料中）`;
+  return `${creatorName}（第 ${task.pagesScanned} 页${task.completed > 0 ? ` · 新增 ${task.completed}` : ''}）`;
+}
+
+export function formatBatchItemStatus(
+  item: PersistentCreatorBatch['items'][number],
+  activeTask?: BatchTaskSnapshot | null,
+): string {
+  if (item.state === 'queued') return '排队中';
+  if (item.state === 'cancelled') return '已取消';
+  if (item.state === 'reserved') return formatBatchActiveStep(activeTask);
+  const outcome =
+    item.outcome &&
+    typeof item.outcome === 'object' &&
+    !Array.isArray(item.outcome)
+      ? (item.outcome as Record<string, unknown>)
+      : null;
+  const added =
+    typeof outcome?.added === 'number' && Number.isFinite(outcome.added)
+      ? outcome.added
+      : undefined;
+  if (item.state === 'complete')
+    return added && added > 0
+      ? `已完成（新增 ${added} 篇）`
+      : '已完成（已是最新，无新增）';
+  return added && added > 0 ? `部分完成（新增 ${added} 篇）` : '部分完成';
 }
 
 export async function advancePersistentBatch<T extends PersistentCreatorBatch>(
