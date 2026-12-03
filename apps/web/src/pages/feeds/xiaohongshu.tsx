@@ -67,6 +67,7 @@ import ManagementFolders from '@web/components/ManagementFolders';
 import { trpc } from '@web/utils/trpc';
 import {
   exportArchiveGroups,
+  findSubscribedCreatorByInput,
   toggleLoadedSelection,
   taskFinished,
   canContinueCreatorQueue,
@@ -235,11 +236,14 @@ export default function Xiaohongshu() {
     },
     [subscriptionApi],
   );
+  const knownCreators = useMemo(
+    () => allCreators.data?.items || creators.data?.items || [],
+    [allCreators.data?.items, creators.data?.items],
+  );
   const creatorsListRef = useRef<Array<{ id: string; displayName: string }>>(
     [],
   );
-  creatorsListRef.current =
-    allCreators.data?.items || creators.data?.items || [];
+  creatorsListRef.current = knownCreators;
   const taskApiRef = useRef({
     subscriptionApi,
     utils,
@@ -1125,26 +1129,102 @@ export default function Xiaohongshu() {
       );
     });
   };
-  const handleResolve = () =>
-    runScoped(addingActive, setAddingBusy, async () => {
+  const directExistingCreator = useMemo(
+    () =>
+      resolution
+        ? null
+        : findSubscribedCreatorByInput(profileUrl, knownCreators),
+    [resolution, profileUrl, knownCreators],
+  );
+  const alreadySubscribed = useMemo(() => {
+    const existingId =
+      resolution?.existingCreatorId ?? directExistingCreator?.id ?? null;
+    if (!existingId) return null;
+    const localCreator =
+      knownCreators.find((creator) => creator.id === existingId) ??
+      directExistingCreator;
+    const groupName = localCreator?.groupId
+      ? groups.data?.items.find((group) => group.id === localCreator.groupId)
+          ?.name || '已分组'
+      : '未分组';
+    return {
+      creatorId: existingId,
+      inputKind: resolution?.inputKind ?? ('profile' as const),
+      name:
+        resolution?.author.name ||
+        localCreator?.displayName ||
+        directExistingCreator?.displayName ||
+        '已订阅博主',
+      profileUrl:
+        resolution?.author.profileUrl ||
+        localCreator?.profileUrl ||
+        directExistingCreator?.profileUrl ||
+        '',
+      groupId: localCreator?.groupId ?? null,
+      groupName,
+      enabled: localCreator?.enabled !== false,
+    };
+  }, [resolution, directExistingCreator, knownCreators, groups.data?.items]);
+  const handleViewExistingCreator = (existingId: string) => {
+    if (!creators.data?.items.some((creator) => creator.id === existingId)) {
+      setCreatorMetricFilter({});
+      pendingCreatorId.current = existingId;
+      if (
+        !allCreators.data?.items.some((creator) => creator.id === existingId)
+      ) {
+        void utils.xiaohongshu.list.invalidate();
+      }
+    }
+    const target = knownCreators.find((creator) => creator.id === existingId);
+    if (
+      folderFilter !== 'all' &&
+      (!target ||
+        (folderFilter === 'ungrouped'
+          ? !!target.groupId
+          : target.groupId !== folderFilter))
+    ) {
+      setFolderFilter('all');
+    }
+    selectCreator(existingId);
+    setProfileUrl('');
+    setResolution(null);
+    setMessage('');
+    setAdding(false);
+  };
+  const handleResolve = () => {
+    if (directExistingCreator) {
+      toast.info(`该博主「${directExistingCreator.displayName}」已订阅`);
+      return;
+    }
+    return runScoped(addingActive, setAddingBusy, async () => {
       setResolution(null);
       const result = await subscriptionApi.resolveSubscription.mutate({
         url: profileUrl.trim(),
       });
       setResolution(result);
+      if (result.existingCreatorId) {
+        toast.info(`该博主「${result.author.name}」已订阅`);
+      }
     });
-  const handleAdd = () =>
-    runScoped(addingActive, setAddingBusy, async () => {
+  };
+  const handleAdd = () => {
+    if (resolution?.existingCreatorId) {
+      handleViewExistingCreator(resolution.existingCreatorId);
+      return;
+    }
+    return runScoped(addingActive, setAddingBusy, async () => {
       if (!resolution) return;
+      if (resolution.existingCreatorId) {
+        handleViewExistingCreator(resolution.existingCreatorId);
+        return;
+      }
       if (new Date(resolution.expiresAt).getTime() <= Date.now()) {
         setResolution(null);
         throw new Error('确认已过期，请重新识别链接。');
       }
       const result = (await subscriptionApi.subscribe.mutate({
         resolutionId: resolution.resolutionId,
-        ...(subscriptionGroup && !resolution.existingCreatorId
-          ? { groupId: subscriptionGroup }
-          : {}),
+        ...(subscriptionGroup ? { groupId: subscriptionGroup } : {}),
       })) as Awaited<ReturnType<typeof subscriptionApi.subscribe.mutate>> & {
         collection?: TaskReceipt;
         collectionError?: string;
@@ -1170,6 +1250,7 @@ export default function Xiaohongshu() {
         .invalidate()
         .catch(() => toast.warning('博主列表刷新失败，请稍后刷新页面'));
     });
+  };
   const advanceCurrentBatch = async (initial: PersistentCreatorBatch) => {
     if (batchAdvancingRef.current) return;
     batchAdvancingRef.current = true;
@@ -1818,10 +1899,11 @@ export default function Xiaohongshu() {
               !!creatorTask &&
               (!taskFinished(creatorTask.task) ||
                 taskSettling(creatorTask.task));
+            const isActive = creatorId === creator.id && !managing;
             return (
               <li
                 key={creator.id}
-                className={`mac-sidebar-item !h-auto min-h-[48px] py-1 ${creatorId === creator.id && !managing ? 'active' : ''}`}
+                className={`mac-sidebar-item xhs-creator-item ${isActive ? 'active' : ''}`}
                 draggable={!folderBusy}
                 onDragStart={(event) => {
                   if (folderBusy) {
@@ -1854,7 +1936,7 @@ export default function Xiaohongshu() {
                   type="button"
                   title={creator.displayName}
                   aria-pressed={creatorId === creator.id}
-                  className="min-w-0 flex-1 break-words text-left text-sm"
+                  className="flex min-w-0 flex-1 items-center gap-2.5 text-left text-sm"
                   onClick={() => selectCreator(creator.id)}
                 >
                   <XhsCreatorAvatar
@@ -1867,26 +1949,37 @@ export default function Xiaohongshu() {
                     }
                     name={creator.displayName}
                   />
-                  <span className="xhs-creator-name">
-                    {creator.displayName}
-                  </span>
-                  <span className="block min-w-0 break-words">
-                    <XhsMetricLine
-                      snapshot={creator.metrics}
-                      creator
-                      showUpdatedAt={false}
-                    />
+                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <span className="xhs-creator-name text-[13px] font-medium">
+                      {creator.displayName}
+                    </span>
+                    <span
+                      className={`block min-w-0 ${isActive ? 'text-white/85' : 'text-neutral-500 dark:text-neutral-400'}`}
+                    >
+                      <XhsMetricLine
+                        snapshot={creator.metrics}
+                        creator
+                        compact
+                        showUpdatedAt={false}
+                      />
+                    </span>
                   </span>
                 </button>
                 <span className="flex shrink-0 flex-col items-end gap-0.5 text-xs">
                   {creatorSyncing && (
-                    <span className="text-primary text-[11px] font-medium">
+                    <span
+                      className={`text-[11px] font-medium ${isActive ? 'text-white/90' : 'text-primary'}`}
+                    >
                       {creatorTask.task.kind === 'download'
                         ? '下载中'
                         : '同步中'}
                     </span>
                   )}
-                  <span className="opacity-60">{creator._count.notes}</span>
+                  <span
+                    className={`tabular-nums ${isActive ? 'text-white/80' : 'opacity-60'}`}
+                  >
+                    {creator._count.notes}
+                  </span>
                 </span>
               </li>
             );
@@ -2880,6 +2973,7 @@ export default function Xiaohongshu() {
           if (!addingActive.current) {
             setAdding(false);
             setResolution(null);
+            setMessage('');
           }
         }}
         isKeyboardDismissDisabled={addingBusy}
@@ -2896,45 +2990,74 @@ export default function Xiaohongshu() {
               onValueChange={(value) => {
                 setProfileUrl(value);
                 setResolution(null);
+                setMessage('');
               }}
               isDisabled={addingBusy}
               maxLength={2000}
             />
-            {resolution && (
+            {alreadySubscribed ? (
               <div
-                className="space-y-2 rounded-lg border p-3"
-                aria-label="确认订阅作者"
+                role="status"
+                aria-label="已订阅博主提醒"
+                className="border-warning-300 bg-warning-50 dark:border-warning-700/60 dark:bg-warning-950/30 space-y-2 rounded-lg border p-3.5 text-sm"
               >
+                <div className="flex flex-wrap items-center gap-2">
+                  <Chip size="sm" color="warning" variant="flat">
+                    已订阅
+                  </Chip>
+                  <span className="text-warning-800 dark:text-warning-300 font-semibold">
+                    {alreadySubscribed.enabled
+                      ? '该博主已订阅，无需重复订阅'
+                      : '该博主已在订阅列表中（当前已停用）'}
+                  </span>
+                </div>
                 <p>
-                  {resolution.inputKind === 'note' ? '笔记作者' : '博主'}：
-                  {resolution.author.name}
+                  {alreadySubscribed.inputKind === 'note' ? '笔记作者' : '博主'}
+                  ：{alreadySubscribed.name}
                 </p>
-                <p className="break-all text-xs text-neutral-500">
-                  {resolution.author.profileUrl}
-                </p>
-                {resolution.existingCreatorId && (
-                  <p>已订阅此博主，确认后可查看笔记。</p>
+                {alreadySubscribed.profileUrl && (
+                  <p className="break-all text-xs text-neutral-500">
+                    {alreadySubscribed.profileUrl}
+                  </p>
                 )}
-                <label className="block text-sm">
-                  订阅文件夹
-                  <select
-                    className="mt-1 w-full rounded border bg-transparent p-2"
-                    aria-label="订阅文件夹"
-                    value={subscriptionGroup}
-                    disabled={addingBusy || !!resolution.existingCreatorId}
-                    onChange={(event) =>
-                      setSubscriptionGroup(event.target.value)
-                    }
-                  >
-                    <option value="">未分组</option>
-                    {groups.data?.items.map((group) => (
-                      <option key={group.id} value={group.id}>
-                        {group.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                <p className="text-xs text-neutral-600 dark:text-neutral-400">
+                  当前分类：{alreadySubscribed.groupName}
+                </p>
               </div>
+            ) : (
+              resolution && (
+                <div
+                  className="space-y-2 rounded-lg border p-3"
+                  aria-label="确认订阅作者"
+                >
+                  <p>
+                    {resolution.inputKind === 'note' ? '笔记作者' : '博主'}：
+                    {resolution.author.name}
+                  </p>
+                  <p className="break-all text-xs text-neutral-500">
+                    {resolution.author.profileUrl}
+                  </p>
+                  <label className="block text-sm">
+                    订阅文件夹
+                    <select
+                      className="mt-1 w-full rounded border bg-transparent p-2"
+                      aria-label="订阅文件夹"
+                      value={subscriptionGroup}
+                      disabled={addingBusy}
+                      onChange={(event) =>
+                        setSubscriptionGroup(event.target.value)
+                      }
+                    >
+                      <option value="">未分组</option>
+                      {groups.data?.items.map((group) => (
+                        <option key={group.id} value={group.id}>
+                          {group.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              )
             )}
             {message && <p role="status">{message}</p>}
           </ModalBody>
@@ -2945,17 +3068,28 @@ export default function Xiaohongshu() {
               onPress={() => {
                 setAdding(false);
                 setResolution(null);
+                setMessage('');
               }}
             >
-              取消
+              {alreadySubscribed ? '关闭' : '取消'}
             </Button>
-            {resolution ? (
+            {alreadySubscribed ? (
+              <Button
+                color="primary"
+                isDisabled={addingBusy}
+                onPress={() =>
+                  handleViewExistingCreator(alreadySubscribed.creatorId)
+                }
+              >
+                前往查看
+              </Button>
+            ) : resolution ? (
               <Button
                 color="primary"
                 isDisabled={addingBusy}
                 onPress={handleAdd}
               >
-                {resolution.existingCreatorId ? '查看已订阅博主' : '确认订阅'}
+                确认订阅
               </Button>
             ) : (
               <Button

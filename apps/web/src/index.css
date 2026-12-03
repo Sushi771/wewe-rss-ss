@@ -1520,10 +1520,12 @@ button:active {
   border-radius: 50%;
   object-fit: cover;
   background: #e8edf4;
+  color: #475569;
+  font-size: 14px;
+  font-weight: 600;
   align-items: center;
   justify-content: center;
-  margin-right: 8px;
-  float: left;
+  flex-shrink: 0;
   overflow: hidden;
 }
 @container reading (max-width: 999px) {
@@ -1621,12 +1623,21 @@ button:active {
 }
 
 /* Keep creator names compact while retaining their full button text and title. */
+.mac-sidebar-item.xhs-creator-item {
+  height: auto;
+  min-height: 52px;
+  padding: 7px 10px;
+  gap: 8px;
+  align-items: center;
+}
+
 .xhs-creator-name {
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
   overflow-wrap: anywhere;
+  line-height: 1.35;
 }
 
 @media (max-height: 700px) {

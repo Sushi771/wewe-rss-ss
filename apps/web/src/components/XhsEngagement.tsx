@@ -5,10 +5,12 @@ import { useEffect, useRef, useState } from 'react';
 export function XhsMetricLine({
   snapshot,
   creator = false,
+  compact = false,
   showUpdatedAt = true,
 }: {
   snapshot: XhsMetricSnapshot | null;
   creator?: boolean;
+  compact?: boolean;
   showUpdatedAt?: boolean;
 }) {
   if (creator) {
@@ -22,7 +24,11 @@ export function XhsMetricLine({
         : null;
     return (
       <span
-        className="text-foreground inline-flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1 text-sm"
+        className={
+          compact
+            ? 'inline-flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs leading-tight text-inherit'
+            : 'text-foreground inline-flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1 text-sm'
+        }
         aria-label="博主资料"
       >
         <span>

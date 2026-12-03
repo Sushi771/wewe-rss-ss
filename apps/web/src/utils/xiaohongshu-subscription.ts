@@ -291,3 +291,40 @@ export async function exportArchiveGroups<
   }
   return { completed, total, cancelled: false };
 }
+
+export type KnownXhsCreator = {
+  id: string;
+  displayName: string;
+  profileUrl: string;
+  externalAuthorId?: string | null;
+  groupId?: string | null;
+  enabled?: boolean;
+};
+
+/** Extract a single unambiguous Xiaohongshu profile author ID from direct profile URL input. */
+export function extractDirectXhsProfileId(raw: string): string | null {
+  const matches = [
+    ...raw.matchAll(
+      /https?:\/\/(?:www\.)?xiaohongshu\.com\/user\/profile\/([a-zA-Z0-9_-]{1,128})(?:[/?#\s]|$)/gi,
+    ),
+  ];
+  const ids = [...new Set(matches.map((match) => match[1]))];
+  return ids.length === 1 ? ids[0] : null;
+}
+
+/** Match a direct profile URL against locally loaded subscribed creators without guessing by nickname. */
+export function findSubscribedCreatorByInput<T extends KnownXhsCreator>(
+  raw: string,
+  creators: readonly T[],
+): T | null {
+  const authorId = extractDirectXhsProfileId(raw);
+  if (!authorId) return null;
+  const canonicalUrl = `https://www.xiaohongshu.com/user/profile/${authorId}`;
+  return (
+    creators.find(
+      (creator) =>
+        creator.externalAuthorId === authorId ||
+        creator.profileUrl === canonicalUrl,
+    ) ?? null
+  );
+}
