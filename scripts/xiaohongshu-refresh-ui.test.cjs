@@ -567,21 +567,47 @@ test('batch progress helpers format active page, creator statuses and smooth pro
 });
 
 test('advancePersistentBatch resumes a paused batch by advancing once before continuing or stopping', async () => {
-  const { advancePersistentBatch } = moduleObject.exports;
-  const pausedBatch = {
+  const { advancePersistentBatch, parsePersistentCreatorBatch } =
+    moduleObject.exports;
+  const pausedBatch = parsePersistentCreatorBatch({
     id: '55555555-5555-4555-8555-555555555555',
     state: 'paused',
+    pauseDetail: {
+      code: 'XHS_SOURCE_UNKNOWN_REJECTION_BLOCKED',
+      message: '小红书暂时限制访问（HTTP 461），风控冷却剩余约 2 分钟',
+      retryAfterMs: 120000,
+      canResume: false,
+    },
     items: [
-      { position: 0, creatorId: 'c1', operationId: 't1', state: 'reserved' },
-      { position: 1, creatorId: 'c2', operationId: null, state: 'queued' },
+      {
+        position: 0,
+        creatorId: 'c1',
+        operationId: 't1',
+        state: 'reserved',
+        outcome: null,
+      },
+      {
+        position: 1,
+        creatorId: 'c2',
+        operationId: null,
+        state: 'queued',
+        outcome: null,
+      },
     ],
-  };
+  });
+  assert.equal(
+    pausedBatch.pauseDetail.message,
+    '小红书暂时限制访问（HTTP 461），风控冷却剩余约 2 分钟',
+  );
+  assert.equal(pausedBatch.pauseDetail.canResume, false);
 
+  const resumeFlags = [];
   let advanceCalls = 0;
   const updates = [];
   const resumed = await advancePersistentBatch(
     pausedBatch,
-    async () => {
+    async (_id, resume) => {
+      resumeFlags.push(resume);
       advanceCalls++;
       if (advanceCalls === 1) {
         return {
@@ -627,8 +653,10 @@ test('advancePersistentBatch resumes a paused batch by advancing once before con
     async () => pausedBatch,
     () => false,
     (next) => updates.push(next),
+    { resume: true },
   );
   assert.equal(advanceCalls, 2);
+  assert.deepEqual(resumeFlags, [true, false]);
   assert.equal(updates.length, 2);
   assert.equal(resumed.items[1].state, 'reserved');
 

@@ -2216,7 +2216,17 @@ export class XhsSubscriptionRuntime
         retryAfterMs: 0,
       };
     }
-    return this.riskStore.status();
+    const status = await this.riskStore.status();
+    if (status.state === 'clear') {
+      this.persistedRisk = undefined;
+      if (this.stopCode) {
+        this.stopCode = undefined;
+        if (this.sessionAbort.signal.aborted && this.cookies) {
+          this.sessionAbort = new AbortController();
+        }
+      }
+    }
+    return status;
   }
   async resetSourceRisk() {
     await this.startupSessionRestore;

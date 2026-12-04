@@ -1813,8 +1813,19 @@ export class TrpcRouter {
       .input(z.object({ batchId: z.string().uuid() }).strict())
       .query(({ input }) => this.xhsBatches.status(input.batchId)),
     advanceRefreshBatch: this.trpcService.protectedProcedure
-      .input(z.object({ batchId: z.string().uuid() }).strict())
-      .mutation(({ input }) => this.xhsBatches.advance(input.batchId)),
+      .input(
+        z
+          .object({
+            batchId: z.string().uuid(),
+            resume: z.boolean().optional(),
+          })
+          .strict(),
+      )
+      .mutation(({ input }) =>
+        this.xhsBatches.advance(input.batchId, {
+          resume: input.resume === true,
+        }),
+      ),
     stopRefreshBatch: this.trpcService.protectedProcedure
       .input(z.object({ batchId: z.string().uuid() }).strict())
       .mutation(({ input }) => this.xhsBatches.stop(input.batchId)),

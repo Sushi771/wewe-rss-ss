@@ -231,8 +231,16 @@ export interface XhsSubscriptionSource {
     signal?: AbortSignal,
   ): Promise<XhsNormalizedCandidate>;
   hasBlockingSourceState?(): boolean;
+  sourceRiskStatus?(): Promise<{
+    state: string;
+    code: string | null;
+    httpStatus: number | null;
+    endpoint: string | null;
+    retryAfterMs: number;
+  }>;
 }
 type Task = XhsSubscriptionTask & {
+  batchId?: string;
   schedule?: { round: string; phase: 'basic' | 'media'; batch?: number };
   scheduledContext?: {
     authorId: string;
@@ -991,6 +999,18 @@ export class XhsSubscriptionService implements OnModuleInit {
       return reject('XHS_SUBSCRIPTION_REQUIRED');
     return c;
   }
+  async sourceRiskStatus() {
+    if (this.source?.sourceRiskStatus) {
+      return this.source.sourceRiskStatus();
+    }
+    return {
+      state: this.source?.hasBlockingSourceState?.() ? 'blocked' : 'clear',
+      code: null as string | null,
+      httpStatus: null as number | null,
+      endpoint: null as string | null,
+      retryAfterMs: 0,
+    };
+  }
   /** Reuse the recurring review lane; the durable batch id is the round identity. */
   async startBatchItem(input: {
     batchId: string;
@@ -1016,10 +1036,150 @@ export class XhsSubscriptionService implements OnModuleInit {
         scheduledState: 'existing' as const,
       };
     if (observed[0].state !== 'queued') return reject('XHS_TASK_STATE_CHANGED');
+    await this.sourceRiskStatus();
     return this.scheduleCreatorList(
       { round: `batch/${input.batchId}`, creatorId: input.creatorId },
       input,
     );
+  }
+  async resumeBatchItem(input: {
+    batchId: string;
+    position: number;
+    creatorId: string;
+    taskId: string;
+  }) {
+    return withChannelExecution(
+      'xiaohongshu',
+      () => this.resumeBatchItemOwned(input),
+      { kind: 'xhs-batch', id: input.batchId },
+      await taskDatabaseFor(this.db),
+    );
+  }
+  private async resumeBatchItemOwned(input: {
+    batchId: string;
+    position: number;
+    creatorId: string;
+    taskId: string;
+  }) {
+    if (
+      !/^[a-f0-9-]{36}$/.test(input.batchId) ||
+      !Number.isSafeInteger(input.position) ||
+      input.position < 0 ||
+      !/^[a-f0-9-]{36}$/.test(input.taskId)
+    )
+      return reject('XHS_TASK_STATE_CHANGED');
+    await this.readyForMutation();
+    await assertChannelRunnable(
+      'xiaohongshu',
+      { kind: 'xhs-batch', id: input.batchId },
+      await taskDatabaseFor(this.db),
+    );
+    if (!this.source) return reject('XHS_SOURCE_UNCONFIGURED');
+    await assertBatchOperationNotCancelled(this.db, input.taskId);
+    if (this.pending.has(input.taskId)) return reject('XHS_TASK_SETTLING');
+    await this.reconcile(input.taskId);
+    if (
+      this.uncertain.has(input.taskId) ||
+      [...this.uncertain.values()].some((t) => t.creatorId === input.creatorId)
+    )
+      return reject('XHS_TASK_RECEIPT_UNCERTAIN');
+    if ([...this.pending.values()].some((t) => t.creatorId === input.creatorId))
+      return reject('XHS_TASK_CONFLICT');
+    if ([...this.pending.values()].filter(active).length >= 20)
+      return reject('XHS_TASK_QUEUE_FULL');
+    const previous = await this.loadTask(input.taskId);
+    if (
+      previous.creatorId !== input.creatorId ||
+      previous.kind !== 'list' ||
+      !['cancelled', 'blocked', 'partial', 'failed'].includes(previous.state) ||
+      previous.knownResponseAuthReviews ||
+      previous.supersededByTaskId ||
+      previous.sourceActive ||
+      previous.sourcePreflight ||
+      (Array.isArray(previous.sourceUnknowns) &&
+        previous.sourceUnknowns.length > 0)
+    )
+      return reject('XHS_TASK_NOT_RESUMABLE');
+    await this.creator(previous.creatorId);
+    const cacheResults = {
+      ...previous.cacheResults,
+      ...Object.fromEntries(
+        Object.entries(previous.items).filter(
+          ([, state]) => state === 'completed',
+        ),
+      ),
+    } as Record<string, 'completed'>;
+    const childTask: Task = {
+      taskId: randomUUID(),
+      creatorId: previous.creatorId,
+      kind: 'list',
+      state: 'queued',
+      batchId: input.batchId,
+      resumedFromTaskId: previous.taskId,
+      pageLimit: previous.pageLimit,
+      collectDetails: previous.collectDetails,
+      collectionScope: previous.collectionScope,
+      selectedIds: previous.selectedIds,
+      reuseCompleteCache: previous.reuseCompleteCache,
+      basicOnly: previous.basicOnly,
+      metadataOnly: previous.metadataOnly,
+      profileChecked: false,
+      basicResults: previous.basicResults,
+      cacheResults,
+      historyExcludedIds: previous.historyExcludedIds,
+      collectionStage: previous.collectDetails ? 'listing' : undefined,
+      cursor: null,
+      cursorHistory: [],
+      listedIds: [],
+      listFinished: false,
+      selectionComplete: false,
+      noteIds: [],
+      items: {},
+      total: 0,
+      completed: 0,
+      skipped: 0,
+      failed: 0,
+      listedAdded: previous.listedAdded ?? 0,
+      metadataSynced: previous.metadataSynced ?? 0,
+      remaining: 0,
+      message: '等待处理',
+    };
+    await this.write(
+      Buffer.byteLength(JSON.stringify(childTask)) + 4096,
+      async (tx) => {
+        const batchRows = await tx.$queryRaw<
+          Array<{ state: string }>
+        >`SELECT state FROM xhs_refresh_batches WHERE id=${input.batchId}`;
+        if (batchRows.length !== 1 || batchRows[0].state !== 'paused')
+          throw new XhsSubscriptionError('XHS_TASK_STATE_CHANGED');
+        const itemRows = await tx.$queryRaw<
+          Array<{
+            operation_id: string | null;
+            state: string;
+            outcome: string | null;
+          }>
+        >`SELECT operation_id,state,outcome FROM xhs_refresh_batch_items WHERE batch_id=${input.batchId} AND position=${input.position} AND creator_id=${input.creatorId}`;
+        if (
+          itemRows.length !== 1 ||
+          itemRows[0].state !== 'reserved' ||
+          itemRows[0].operation_id !== input.taskId ||
+          itemRows[0].outcome !== null
+        )
+          throw new XhsSubscriptionError('XHS_TASK_STATE_CHANGED');
+        await this.persistIn(tx, childTask);
+        const itemChanged =
+          await tx.$executeRaw`UPDATE xhs_refresh_batch_items SET operation_id=${childTask.taskId} WHERE batch_id=${input.batchId} AND position=${input.position} AND creator_id=${input.creatorId} AND state='reserved' AND operation_id=${input.taskId} AND outcome IS NULL`;
+        if (itemChanged !== 1)
+          throw new XhsSubscriptionError('XHS_TASK_STATE_CHANGED');
+        const batchChanged =
+          await tx.$executeRaw`UPDATE xhs_refresh_batches SET state='running' WHERE id=${input.batchId} AND state='paused'`;
+        if (batchChanged !== 1)
+          throw new XhsSubscriptionError('XHS_TASK_STATE_CHANGED');
+      },
+    );
+    this.pending.set(childTask.taskId, childTask);
+    this.schedulePendingTask(childTask);
+    return { taskId: childTask.taskId, creatorId: input.creatorId };
   }
   async refresh(input: { id: string; maxPages?: number }) {
     if (
@@ -1780,12 +1940,21 @@ export class XhsSubscriptionService implements OnModuleInit {
       this.pending.delete(t.taskId);
       throw e;
     }
+    const bypassGlobalLane =
+      managedClock || (localOnly === true && !startAfter);
+    this.schedulePendingTask(t, directory, startAfter, bypassGlobalLane);
+    return { taskId: t.taskId, creatorId };
+  }
+  private schedulePendingTask(
+    t: Task,
+    directory?: string,
+    startAfter?: Promise<boolean>,
+    bypassGlobalLane = false,
+  ) {
     // Do not wait for a different creator's interactive archive or batch
     // barrier. Shared source ownership and dispatch budgets still gate every call.
     // Local-only cached downloads need zero XHS network calls and can execute
     // per-creator without waiting behind another creator's background sync.
-    const bypassGlobalLane =
-      managedClock || (localOnly === true && !startAfter);
     const work = (bypassGlobalLane ? Promise.resolve() : this.lane)
       .then(async () => {
         if (startAfter && !(await startAfter)) {
@@ -1803,25 +1972,24 @@ export class XhsSubscriptionService implements OnModuleInit {
           process.env.WEWE_MANAGED_RUNTIME_MODE !== 'scheduled-dual-v1'
         )
           return this.run(t, directory);
-        const previous = this.creatorRuns.get(creatorId) ?? Promise.resolve();
+        const previous = this.creatorRuns.get(t.creatorId) ?? Promise.resolve();
         const run = previous.then(() => this.run(t, directory));
         const tail = run.then(
           () => undefined,
           () => undefined,
         );
-        this.creatorRuns.set(creatorId, tail);
+        this.creatorRuns.set(t.creatorId, tail);
         try {
           return await run;
         } finally {
-          if (this.creatorRuns.get(creatorId) === tail)
-            this.creatorRuns.delete(creatorId);
+          if (this.creatorRuns.get(t.creatorId) === tail)
+            this.creatorRuns.delete(t.creatorId);
         }
       })
       .catch(() => {
         /* persisted checkpoint remains recoverable; do not replay */
       });
     if (!bypassGlobalLane) this.lane = work;
-    return { taskId: t.taskId, creatorId };
   }
   private async loadTask(taskId: string): Promise<Task> {
     if (
@@ -1893,6 +2061,8 @@ export class XhsSubscriptionService implements OnModuleInit {
         t.sourcePreflight ||
         (Array.isArray(t.sourceUnknowns) && t.sourceUnknowns.length > 0),
       ),
+      hasKnownAuthReviews: Boolean(t.knownResponseAuthReviews),
+      supersededByTaskId: t.supersededByTaskId,
       sourceBlocked: Boolean(this.source?.hasBlockingSourceState?.()),
     };
   }
@@ -2577,7 +2747,10 @@ export class XhsSubscriptionService implements OnModuleInit {
               : t.collectionScope === 'selected'
                 ? discovered.filter((id) => t.selectedIds?.includes(id))
                 : [...discovered];
-          if (t.schedule?.phase === 'basic' && t.historyExcludedIds?.length)
+          if (
+            (t.schedule?.phase === 'basic' || Boolean(t.batchId)) &&
+            t.historyExcludedIds?.length
+          )
             t.noteIds = t.noteIds.filter(
               (id) => !t.historyExcludedIds!.includes(id),
             );
@@ -3982,7 +4155,7 @@ export class XhsSubscriptionService implements OnModuleInit {
               if (page.nextCursor !== null && !pageIds.size)
                 throw new XhsSubscriptionError('XHS_LIST_NO_PROGRESS');
               const isBatchTask = Boolean(
-                t.schedule?.round.startsWith('batch/'),
+                t.schedule?.round.startsWith('batch/') || t.batchId,
               );
               const stopOnKnownPage =
                 isBatchTask &&

@@ -9,6 +9,12 @@ export type PersistentCreatorBatch = {
   id: string;
   archived?: boolean;
   state: 'running' | 'paused' | 'stopped' | 'complete';
+  pauseDetail?: {
+    code?: string;
+    message: string;
+    retryAfterMs?: number;
+    canResume?: boolean;
+  };
   items: Array<{
     position: number;
     creatorId: string;
@@ -135,11 +141,37 @@ export function parsePersistentCreatorBatch(
   );
   if (batch.archived !== undefined && typeof batch.archived !== 'boolean')
     throw new Error('Invalid archive marker');
+  let pauseDetail: PersistentCreatorBatch['pauseDetail'];
+  if (batch.pauseDetail !== undefined) {
+    if (
+      !batch.pauseDetail ||
+      typeof batch.pauseDetail !== 'object' ||
+      Array.isArray(batch.pauseDetail)
+    )
+      throw new Error('Invalid pause detail');
+    const detail = batch.pauseDetail as Record<string, unknown>;
+    if (typeof detail.message !== 'string' || !detail.message.trim())
+      throw new Error('Invalid pause detail');
+    pauseDetail = {
+      message: detail.message,
+      ...(typeof detail.code === 'string' && detail.code
+        ? { code: detail.code }
+        : {}),
+      ...(typeof detail.retryAfterMs === 'number' &&
+      Number.isFinite(detail.retryAfterMs)
+        ? { retryAfterMs: detail.retryAfterMs }
+        : {}),
+      ...(typeof detail.canResume === 'boolean'
+        ? { canResume: detail.canResume }
+        : {}),
+    };
+  }
   return {
     id: batch.id,
     state,
     items,
     ...(batch.archived === true ? { archived: true } : {}),
+    ...(pauseDetail ? { pauseDetail } : {}),
   };
 }
 export function parseOptionalPersistentCreatorBatch(
@@ -395,17 +427,19 @@ export function formatBatchItemStatus(
 
 export async function advancePersistentBatch<T extends PersistentCreatorBatch>(
   initial: T,
-  advance: (id: string) => Promise<T>,
+  advance: (id: string, resume: boolean) => Promise<T>,
   status: (id: string) => Promise<T>,
   shouldStop: () => boolean,
   onUpdate: (batch: T) => void,
+  options?: { resume?: boolean },
 ): Promise<T> {
   let current = initial;
   for (let i = 0; i <= initial.items.length && !shouldStop(); i++) {
-    if (current.state !== 'running' && !(i === 0 && current.state === 'paused'))
-      break;
+    const shouldResume =
+      i === 0 && current.state === 'paused' && options?.resume !== false;
+    if (current.state !== 'running' && !shouldResume) break;
     const previous = JSON.stringify(current);
-    const next = await advance(current.id);
+    const next = await advance(current.id, shouldResume);
     if (next.id !== current.id) throw new Error('批次身份不一致。');
     if (shouldStop()) {
       current = await status(current.id);

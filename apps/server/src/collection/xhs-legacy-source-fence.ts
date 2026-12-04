@@ -291,6 +291,16 @@ export type LegacyBatchTask = {
   creatorId: string;
 };
 
+const CONFIRMED_GLOBAL_STOP_CODES = new Set([
+  'XHS_SOURCE_AUTHENTICATION_BLOCKED',
+  'XHS_SOURCE_VERIFICATION_BLOCKED',
+  'XHS_SOURCE_UNKNOWN_REJECTION_BLOCKED',
+  'XHS_SOURCE_PERMISSION_BLOCKED',
+  'XHS_SOURCE_SIGNATURE_BLOCKED',
+  'XHS_SOURCE_RATE_LIMIT_BLOCKED',
+  'XHS_DOWNLOAD_BLOCKED',
+]);
+
 async function isSettledStoppedBatchTask(db: LegacyXhsQuery, item: any) {
   const rows = await db.$queryRaw<
     Array<{ id: string; creator_id: string; state: string; document: string }>
@@ -319,13 +329,28 @@ async function isSettledStoppedBatchTask(db: LegacyXhsQuery, item: any) {
     doc.kind !== 'list' ||
     doc.sourceActive ||
     doc.sourcePreflight ||
+    doc.knownResponseAuthReviews ||
     (Array.isArray(doc.sourceUnknowns) && doc.sourceUnknowns.length > 0)
   )
     return false;
+  const hasUnknownDispatch =
+    doc.taskFailure?.dispatched === 'unknown' ||
+    (!!doc.sourceFailures &&
+      typeof doc.sourceFailures === 'object' &&
+      !Array.isArray(doc.sourceFailures) &&
+      Object.values(doc.sourceFailures).some(
+        (entry: any) => entry?.dispatched === 'unknown',
+      ));
+  const confirmedGlobalStop =
+    ['partial', 'blocked', 'failed'].includes(row.state) &&
+    typeof doc.code === 'string' &&
+    CONFIRMED_GLOBAL_STOP_CODES.has(doc.code) &&
+    !hasUnknownDispatch;
   return (
     row.state === 'cancelled' ||
     (row.state === 'partial' &&
       (doc.remaining === 0 || doc.taskFailure?.dispatched === false)) ||
+    confirmedGlobalStop ||
     doc.code === 'XHS_SCHEDULE_SOURCE_BLOCKED' ||
     doc.taskFailure?.dispatched === false
   );

@@ -36,6 +36,22 @@ type Item = {
 };
 type Batch = { id: string; state: string };
 
+export type BatchPauseDetail = {
+  code?: string;
+  message: string;
+  retryAfterMs?: number;
+  canResume?: boolean;
+};
+
+function formatCooldownWait(ms: number): string {
+  const seconds = Math.max(1, Math.ceil(ms / 1000));
+  const minutes = Math.floor(seconds / 60);
+  const rem = seconds % 60;
+  if (minutes > 0)
+    return rem > 0 ? `${minutes} 分 ${rem} 秒` : `${minutes} 分钟`;
+  return `${seconds} 秒`;
+}
+
 /** Persistent orchestration; an unproved reserved operation is never sent again. */
 export class XiaohongshuBatches {
   constructor(
@@ -259,6 +275,86 @@ export class XiaohongshuBatches {
     return visible.length ? this.status(visible[0].id) : null;
   }
 
+  private async resolvePauseDetail(items: Item[]): Promise<BatchPauseDetail> {
+    const risk = await this.xhs.sourceRiskStatus();
+    if (risk.state === 'blocked') {
+      if (risk.code === 'XHS_SOURCE_AUTHENTICATION_BLOCKED') {
+        return {
+          code: risk.code,
+          message:
+            '小红书登录已失效，请先在账号管理中重新登录后再点击继续更新。',
+          canResume: false,
+        };
+      }
+      if (risk.retryAfterMs > 0) {
+        const httpHint = risk.httpStatus ? `（HTTP ${risk.httpStatus}）` : '';
+        return {
+          code: risk.code ?? undefined,
+          message: `小红书暂时限制访问${httpHint}，风控冷却剩余约 ${formatCooldownWait(risk.retryAfterMs)}，请稍后再点击继续更新。`,
+          retryAfterMs: risk.retryAfterMs,
+          canResume: false,
+        };
+      }
+      return {
+        code: risk.code ?? undefined,
+        message:
+          '存在待核对的历史来源状态，无法自动继续，请先检查账号或任务状态，或点击停止更新。',
+        canResume: false,
+      };
+    }
+    if (risk.state === 'pending') {
+      return {
+        code: risk.code ?? undefined,
+        message: '当前仍有进行中的小红书请求，请稍后再点击继续更新。',
+        ...(risk.retryAfterMs > 0 ? { retryAfterMs: risk.retryAfterMs } : {}),
+        canResume: false,
+      };
+    }
+    const reserved = items.find(
+      (i) => i.state === 'reserved' && i.operation_id,
+    );
+    if (reserved?.operation_id) {
+      try {
+        const task = await this.xhs.batchTaskProgress(reserved.operation_id);
+        if (
+          task.hasSourceFenceState ||
+          task.hasKnownAuthReviews ||
+          task.supersededByTaskId
+        ) {
+          return {
+            code: task.code,
+            message:
+              '当前博主存在未确认的历史请求，无法自动继续；请点击停止更新或先检查任务状态。',
+            canResume: false,
+          };
+        }
+        if (isGlobalXhsStopCode(task.code)) {
+          return {
+            code: task.code,
+            message:
+              '此前因小红书访问受限已暂停，冷却已结束，可点击继续更新恢复剩余进度。',
+            canResume: true,
+          };
+        }
+      } catch {
+        const jobs = await this.db.$queryRaw<
+          Array<{ state: string }>
+        >`SELECT state FROM xhs_refresh_jobs WHERE creator_id=${reserved.creator_id} AND owner=${reserved.operation_id}`;
+        if (!jobs.length || jobs[0].state !== 'complete') {
+          return {
+            message:
+              '当前博主存在未确认的历史请求，无法自动继续；请点击停止更新或先检查任务状态。',
+            canResume: false,
+          };
+        }
+      }
+    }
+    return {
+      message: '全部更新已暂停，可点击继续或停止更新。',
+      canResume: true,
+    };
+  }
+
   async status(id: string) {
     const rows = await this.db.$queryRaw<
       Batch[]
@@ -276,6 +372,9 @@ export class XiaohongshuBatches {
         await taskDatabaseFor(this.db),
       ),
       state: rows[0].state,
+      ...(rows[0].state === 'paused'
+        ? { pauseDetail: await this.resolvePauseDetail(items) }
+        : {}),
       items: items.map((i) => ({
         position: i.position,
         creatorId: i.creator_id,
@@ -338,20 +437,31 @@ export class XiaohongshuBatches {
     return this.status(id);
   }
 
-  async advance(...input: Parameters<XiaohongshuBatches['advanceOwned']>) {
+  async advance(id: string, options?: { resume?: boolean }) {
     return withChannelExecution(
       'xiaohongshu',
-      () => this.advanceOwned(...input),
-      { kind: 'xhs-batch', id: input[0] },
+      () => this.advanceOwned(id, options),
+      { kind: 'xhs-batch', id },
       await taskDatabaseFor(this.db),
     );
   }
-  private async advanceOwned(id: string) {
+  private async advanceOwned(id: string, options?: { resume?: boolean }) {
+    const resume = options?.resume === true;
     await assertChannelRunnable(
       'xiaohongshu',
       { kind: 'xhs-batch', id },
       await taskDatabaseFor(this.db),
     );
+    if (resume) {
+      const risk = await this.xhs.sourceRiskStatus();
+      if (risk.state !== 'clear') {
+        const current = await this.db.$queryRaw<
+          Batch[]
+        >`SELECT id,state FROM xhs_refresh_batches WHERE id=${id}`;
+        if (current.length !== 1) throw new Error('XHS_BATCH_NOT_FOUND');
+        if (current[0].state === 'paused') return this.status(id);
+      }
+    }
     const reservation = await this.db.$transaction(
       async (tx) => {
         const rows = await tx.$queryRaw<
@@ -363,8 +473,20 @@ export class XiaohongshuBatches {
           Item[]
         >`SELECT position,creator_id,operation_id,state,outcome FROM xhs_refresh_batch_items WHERE batch_id=${id} AND state='reserved'`;
         if (existing.length > 1) throw new Error('XHS_BATCH_CORRUPT');
-        if (existing.length) return { item: existing[0], fresh: false };
-        if (rows[0].state === 'paused') return null;
+        if (existing.length)
+          return { item: existing[0], fresh: false, batchState: rows[0].state };
+        if (rows[0].state === 'paused') {
+          if (!resume) return null;
+          const nextQueued = await tx.$queryRaw<
+            Item[]
+          >`SELECT position,creator_id,operation_id,state,outcome FROM xhs_refresh_batch_items WHERE batch_id=${id} AND state='queued' ORDER BY position LIMIT 1`;
+          if (!nextQueued.length) {
+            await tx.$executeRaw`UPDATE xhs_refresh_batches SET state='complete' WHERE id=${id} AND state='paused'`;
+            return null;
+          }
+          await tx.$executeRaw`UPDATE xhs_refresh_batches SET state='running' WHERE id=${id} AND state='paused'`;
+          return { item: nextQueued[0], fresh: true, batchState: 'running' };
+        }
         const next = await tx.$queryRaw<
           Item[]
         >`SELECT position,creator_id,operation_id,state,outcome FROM xhs_refresh_batch_items WHERE batch_id=${id} AND state='queued' ORDER BY position LIMIT 1`;
@@ -372,7 +494,7 @@ export class XiaohongshuBatches {
           await tx.$executeRaw`UPDATE xhs_refresh_batches SET state='complete' WHERE id=${id} AND state='running'`;
           return null;
         }
-        return { item: next[0], fresh: true };
+        return { item: next[0], fresh: true, batchState: 'running' };
       },
       { maxWait: 15_000, timeout: 15_000 },
     );
@@ -412,6 +534,14 @@ export class XiaohongshuBatches {
       historyExcludedCount?: number;
     } | null = null;
     let legacyReceipt: string | undefined;
+    let resumeCandidate:
+      | {
+          batchId: string;
+          position: number;
+          creatorId: string;
+          taskId: string;
+        }
+      | undefined;
     const storedTask = await this.db.$queryRaw<
       Array<{ id: string }>
     >`SELECT id FROM xhs_subscription_tasks WHERE id=${item.operation_id} AND creator_id=${item.creator_id}`;
@@ -423,8 +553,13 @@ export class XiaohongshuBatches {
           task.taskId !== item.operation_id
         )
           throw new Error('XHS_BATCH_CORRUPT');
-        if (task.state === 'queued' || task.state === 'running')
+        if (task.state === 'queued' || task.state === 'running') {
+          if (resume && reservation.batchState === 'paused') {
+            await this.db
+              .$executeRaw`UPDATE xhs_refresh_batches SET state='running' WHERE id=${id} AND state='paused'`;
+          }
           return this.status(id);
+        }
         const added =
           task.listedAdded ?? (task.collectDetails ? 0 : task.completed);
         const metadataSynced = task.metadataSynced ?? 0;
@@ -478,6 +613,21 @@ export class XiaohongshuBatches {
             failureScope: 'article',
             failedCount: task.failed,
           };
+        } else if (
+          resume &&
+          reservation.batchState === 'paused' &&
+          ['partial', 'blocked', 'failed', 'cancelled'].includes(task.state) &&
+          !task.hasSourceFenceState &&
+          !task.hasKnownAuthReviews &&
+          !task.supersededByTaskId &&
+          !task.sourceBlocked
+        ) {
+          resumeCandidate = {
+            batchId: id,
+            position: item.position,
+            creatorId: item.creator_id,
+            taskId: item.operation_id,
+          };
         }
       } catch {
         return this.status(id);
@@ -508,6 +658,10 @@ export class XiaohongshuBatches {
           /* malformed legacy receipt remains paused */
         }
       }
+    }
+    if (resumeCandidate) {
+      await this.xhs.resumeBatchItem(resumeCandidate);
+      return this.status(id);
     }
     await this.db.$transaction(
       async (tx) => {

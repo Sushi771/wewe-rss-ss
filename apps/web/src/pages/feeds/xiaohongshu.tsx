@@ -1269,16 +1269,19 @@ export default function Xiaohongshu() {
         .catch(() => toast.warning('博主列表刷新失败，请稍后刷新页面'));
     });
   };
-  const advanceCurrentBatch = async (initial: PersistentCreatorBatch) => {
+  const advanceCurrentBatch = async (
+    initial: PersistentCreatorBatch,
+    options?: { resume?: boolean },
+  ) => {
     if (batchAdvancingRef.current) return;
     batchAdvancingRef.current = true;
     setBatchAdvancing(true);
     try {
       const currentBatch = await advancePersistentBatch(
         initial,
-        (batchId) =>
+        (batchId, resume) =>
           advanceBatch
-            .mutateAsync({ batchId })
+            .mutateAsync({ batchId, ...(resume ? { resume: true } : {}) })
             .then(parsePersistentCreatorBatch),
         (batchId) =>
           utils.xiaohongshu.refreshBatchStatus
@@ -1286,6 +1289,7 @@ export default function Xiaohongshu() {
             .then(parsePersistentCreatorBatch),
         () => stopRequested.current,
         rememberBatch,
+        { resume: options?.resume === true },
       );
       await Promise.all([
         utils.xiaohongshu.list.invalidate(),
@@ -1307,7 +1311,10 @@ export default function Xiaohongshu() {
               : `全部更新完成（${done} 位博主）`,
           );
       } else if (currentBatch.state === 'paused') {
-        toast.warning('全部更新已暂停，可点击继续或停止更新。');
+        toast.warning(
+          currentBatch.pauseDetail?.message ||
+            '全部更新已暂停，可点击继续或停止更新。',
+        );
       }
     } finally {
       batchAdvancingRef.current = false;
@@ -1315,6 +1322,14 @@ export default function Xiaohongshu() {
     }
   };
   advanceCurrentBatchRef.current = advanceCurrentBatch;
+  const handleResumeRefresh = () => {
+    const currentBatch = batchRef.current;
+    if (!currentBatch) return;
+    stopRequested.current = false;
+    void advanceCurrentBatch(currentBatch, { resume: true }).catch((cause) => {
+      toast.error(failureMessage(cause, '继续全部更新失败，请重试。'));
+    });
+  };
   const handleRefreshAll = () =>
     runScoped(batchStartingRef, setBatchStarting, async () => {
       if (!batchChecked || !(await ensureCanRefresh())) return;
@@ -2172,14 +2187,7 @@ export default function Xiaohongshu() {
                     color="primary"
                     variant="flat"
                     isDisabled={stopping || batchAdvancing}
-                    onPress={() => {
-                      stopRequested.current = false;
-                      void advanceCurrentBatch(batch).catch((cause) => {
-                        toast.error(
-                          failureMessage(cause, '继续全部更新失败，请重试。'),
-                        );
-                      });
-                    }}
+                    onPress={handleResumeRefresh}
                   >
                     继续更新
                   </Button>
@@ -2196,6 +2204,14 @@ export default function Xiaohongshu() {
               </>
             }
           >
+            {batch.state === 'paused' && batch.pauseDetail?.message && (
+              <p
+                role="status"
+                className="text-warning-600 dark:text-warning-400 py-1 text-xs font-medium"
+              >
+                {batch.pauseDetail.message}
+              </p>
+            )}
             <p className="py-1 text-xs text-neutral-500">
               更新方式：查新笔记并补齐发布时间与互动数据（不下载正文和媒体，已有完整数据自动跳过）·
               请求间隔：2–3 秒随机
@@ -2251,14 +2267,7 @@ export default function Xiaohongshu() {
                     color="primary"
                     variant="flat"
                     isDisabled={stopping || batchAdvancing}
-                    onPress={() => {
-                      stopRequested.current = false;
-                      void advanceCurrentBatch(batch).catch((cause) => {
-                        toast.error(
-                          failureMessage(cause, '继续全部更新失败，请重试。'),
-                        );
-                      });
-                    }}
+                    onPress={handleResumeRefresh}
                   >
                     继续更新
                   </Button>
