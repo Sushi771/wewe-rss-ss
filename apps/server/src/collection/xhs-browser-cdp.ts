@@ -41,9 +41,12 @@ export interface XhsBrowserLauncher {
   ensureTab(options?: {
     openUrl?: string;
     bringToFront?: boolean;
+    headless?: boolean;
   }): Promise<XhsBrowserTab>;
   getActiveTab(): XhsBrowserTab | null;
   isRunning(): boolean;
+  isHeadless?(): boolean;
+  onExit?(listener: () => void): () => void;
   close(): Promise<void>;
 }
 
@@ -291,6 +294,7 @@ class CdpTabSession implements XhsBrowserTab {
   static async connect(
     wsUrl: string,
     onDisconnect: () => void,
+    options?: { stripHeadlessUa?: boolean },
   ): Promise<CdpTabSession> {
     const WsCtor = getWebSocketCtor();
     const ws = await new Promise<MinimalWebSocket>((resolve, reject) => {
@@ -319,6 +323,21 @@ class CdpTabSession implements XhsBrowserTab {
       maxTotalBufferSize: 16 * 1024 * 1024,
       maxResourceBufferSize: 4 * 1024 * 1024,
     });
+    if (options?.stripHeadlessUa) {
+      const ver = await session
+        .send('Browser.getVersion', undefined, 5_000)
+        .catch(() => null);
+      const rawUa = typeof ver?.userAgent === 'string' ? ver.userAgent : '';
+      if (/Headless/i.test(rawUa)) {
+        const normalUa = rawUa
+          .replace(/HeadlessChrome\//gi, 'Chrome/')
+          .replace(/HeadlessEdg\//gi, 'Edg/')
+          .replace(/Headless/gi, '');
+        await session
+          .send('Network.setUserAgentOverride', { userAgent: normalUa }, 5_000)
+          .catch(() => {});
+      }
+    }
     return session;
   }
 
@@ -556,6 +575,8 @@ export class LocalChromiumCdpLauncher implements XhsBrowserLauncher {
   private debugPort: number | null = null;
   private activeTab: CdpTabSession | null = null;
   private launching: Promise<XhsBrowserTab> | null = null;
+  private headlessMode = false;
+  private readonly exitListeners = new Set<() => void>();
 
   constructor(readonly profileDir: string) {}
 
@@ -569,6 +590,17 @@ export class LocalChromiumCdpLauncher implements XhsBrowserLauncher {
     );
   }
 
+  isHeadless(): boolean {
+    return this.isRunning() && this.headlessMode;
+  }
+
+  onExit(listener: () => void): () => void {
+    this.exitListeners.add(listener);
+    return () => {
+      this.exitListeners.delete(listener);
+    };
+  }
+
   getActiveTab(): XhsBrowserTab | null {
     return this.activeTab?.isConnected() ? this.activeTab : null;
   }
@@ -576,12 +608,27 @@ export class LocalChromiumCdpLauncher implements XhsBrowserLauncher {
   async ensureTab(options?: {
     openUrl?: string;
     bringToFront?: boolean;
+    headless?: boolean;
   }): Promise<XhsBrowserTab> {
+    const wantVisible =
+      options?.bringToFront === true || options?.headless === false;
     if (this.activeTab?.isConnected()) {
-      if (options?.bringToFront) await this.activeTab.bringToFront();
-      return this.activeTab;
+      if (wantVisible && this.headlessMode) {
+        await this.close();
+      } else {
+        if (options?.bringToFront) await this.activeTab.bringToFront();
+        return this.activeTab;
+      }
     }
-    if (this.launching) return this.launching;
+    if (this.launching) {
+      const pendingTab = await this.launching;
+      if (wantVisible && this.headlessMode) {
+        await this.close();
+      } else {
+        if (options?.bringToFront) await pendingTab.bringToFront();
+        return pendingTab;
+      }
+    }
     this.launching = this.launchOrAttach(options).finally(() => {
       this.launching = null;
     });
@@ -591,15 +638,26 @@ export class LocalChromiumCdpLauncher implements XhsBrowserLauncher {
   private async launchOrAttach(options?: {
     openUrl?: string;
     bringToFront?: boolean;
+    headless?: boolean;
   }): Promise<XhsBrowserTab> {
     const openUrl = options?.openUrl || 'https://www.xiaohongshu.com/';
+    const headless =
+      options?.bringToFront === true ? false : (options?.headless ?? true);
     if (this.isRunning() && this.debugPort) {
-      const attached = await this.attachToPort(this.debugPort, openUrl);
-      if (attached) {
-        if (options?.bringToFront) await attached.bringToFront();
-        return attached;
+      if (!headless && this.headlessMode) {
+        await this.close();
+      } else {
+        const attached = await this.attachToPort(
+          this.debugPort,
+          openUrl,
+          this.headlessMode,
+        );
+        if (attached) {
+          if (options?.bringToFront) await attached.bringToFront();
+          return attached;
+        }
+        await this.close();
       }
-      await this.close();
     }
     const candidate = this.detectBrowser();
     if (!candidate) {
@@ -608,29 +666,40 @@ export class LocalChromiumCdpLauncher implements XhsBrowserLauncher {
     mkdirSync(this.profileDir, { recursive: true });
     const port = await findFreeLocalPort();
     const args = [
+      ...(headless ? ['--headless=new'] : []),
       `--remote-debugging-port=${port}`,
       `--user-data-dir=${this.profileDir}`,
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-background-timer-throttling',
       '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
       '--window-size=1280,860',
       openUrl,
     ];
     const child = spawn(candidate.executablePath, args, {
       detached: false,
       stdio: 'ignore',
-      windowsHide: false,
+      windowsHide: headless,
     });
     this.child = child;
     this.debugPort = port;
+    this.headlessMode = headless;
     child.once('exit', () => {
       if (this.child === child) {
         this.child = null;
         this.debugPort = null;
+        this.headlessMode = false;
         if (this.activeTab) {
           void this.activeTab.close();
           this.activeTab = null;
+        }
+        for (const listener of [...this.exitListeners]) {
+          try {
+            listener();
+          } catch {
+            /* isolate listener errors */
+          }
         }
       }
     });
@@ -640,7 +709,7 @@ export class LocalChromiumCdpLauncher implements XhsBrowserLauncher {
       if (!this.isRunning()) {
         throw new XhsSubscriptionError('XHS_SOURCE_TRANSPORT_BLOCKED');
       }
-      const tab = await this.attachToPort(port, openUrl);
+      const tab = await this.attachToPort(port, openUrl, headless);
       if (tab) {
         if (options?.bringToFront) await tab.bringToFront();
         return tab;
@@ -654,6 +723,7 @@ export class LocalChromiumCdpLauncher implements XhsBrowserLauncher {
   private async attachToPort(
     port: number,
     openUrl: string,
+    stripHeadlessUa: boolean,
   ): Promise<CdpTabSession | null> {
     try {
       const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
@@ -693,6 +763,7 @@ export class LocalChromiumCdpLauncher implements XhsBrowserLauncher {
             this.activeTab = null;
           }
         },
+        { stripHeadlessUa },
       );
       this.activeTab = tab;
       return tab;
@@ -703,18 +774,29 @@ export class LocalChromiumCdpLauncher implements XhsBrowserLauncher {
 
   async close(): Promise<void> {
     const tab = this.activeTab;
+    const child = this.child;
     this.activeTab = null;
+    this.child = null;
+    this.debugPort = null;
+    this.headlessMode = false;
+    if (tab?.isConnected()) {
+      await tab.send('Browser.close', undefined, 2_500).catch(() => {});
+    }
     if (tab) {
       await tab.close().catch(() => {});
     }
-    const child = this.child;
-    this.child = null;
-    this.debugPort = null;
     if (child && !child.killed && child.exitCode === null) {
-      try {
-        child.kill();
-      } catch {
-        /* ignore */
+      const exited = new Promise<void>((resolve) => {
+        child.once('exit', () => resolve());
+      });
+      await Promise.race([exited, sleep(3_000)]);
+      if (!child.killed && child.exitCode === null) {
+        try {
+          child.kill();
+        } catch {
+          /* ignore */
+        }
+        await Promise.race([exited, sleep(600)]);
       }
     }
   }

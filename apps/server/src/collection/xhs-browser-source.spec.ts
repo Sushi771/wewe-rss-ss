@@ -118,7 +118,15 @@ class FakeBrowserLauncher implements XhsBrowserLauncher {
       'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
   };
   running = false;
+  headless = false;
+  closeCalls = 0;
+  ensureTabCalls: Array<{
+    openUrl?: string;
+    bringToFront?: boolean;
+    headless?: boolean;
+  }> = [];
   tab = new FakeBrowserTab();
+  private readonly exitListeners = new Set<() => void>();
 
   detectBrowser(): BrowserCandidate | null {
     return this.browser;
@@ -127,8 +135,12 @@ class FakeBrowserLauncher implements XhsBrowserLauncher {
   async ensureTab(options?: {
     openUrl?: string;
     bringToFront?: boolean;
+    headless?: boolean;
   }): Promise<XhsBrowserTab> {
+    this.ensureTabCalls.push({ ...(options ?? {}) });
     this.running = true;
+    this.headless =
+      options?.bringToFront === true ? false : (options?.headless ?? true);
     this.tab.connected = true;
     if (options?.bringToFront) await this.tab.bringToFront();
     return this.tab;
@@ -142,8 +154,30 @@ class FakeBrowserLauncher implements XhsBrowserLauncher {
     return this.running;
   }
 
-  async close(): Promise<void> {
+  isHeadless(): boolean {
+    return this.running && this.headless;
+  }
+
+  onExit(listener: () => void): () => void {
+    this.exitListeners.add(listener);
+    return () => {
+      this.exitListeners.delete(listener);
+    };
+  }
+
+  simulateExternalClose() {
     this.running = false;
+    this.headless = false;
+    this.tab.connected = false;
+    for (const listener of [...this.exitListeners]) {
+      listener();
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closeCalls++;
+    this.running = false;
+    this.headless = false;
     await this.tab.close();
   }
 }
@@ -335,6 +369,63 @@ describe('XhsBrowserSource, XhsSourceRouter and clearStaleLocalFence', () => {
       'XHS_SOURCE_VERIFICATION_BLOCKED',
     );
     expect(source.hasBlockingSourceState()).toBe(true);
+    expect(
+      launcher.ensureTabCalls.some(
+        (call) => call.headless === false && call.bringToFront === true,
+      ),
+    ).toBe(true);
+
+    // Manually closing the visible window resets transient pause state so next sync checks silently.
+    launcher.simulateExternalClose();
+    expect(source.hasBlockingSourceState()).toBe(false);
+    expect((await source.sourceRiskStatus()).state).toBe('clear');
+  });
+
+  it('runs routine sync silently in headless mode and transparently recovers if the browser closes mid-sync', async () => {
+    const launcher = new FakeBrowserLauncher();
+    const authorId = 'author_recover_1';
+    let navAttempt = 0;
+    launcher.tab.onNavigate = (_url, emit) => {
+      navAttempt++;
+      if (navAttempt === 1) {
+        launcher.tab.connected = false;
+        throw new Error('CDP connection closed');
+      }
+      emit({
+        url: `https://edith.xiaohongshu.com/api/sns/web/v1/user_posted?user_id=${authorId}&cursor=`,
+        status: 200,
+        body: {
+          success: true,
+          code: 0,
+          data: {
+            notes: [
+              {
+                note_id: 'recover_n1',
+                display_title: 'Recovered Note',
+                type: 'normal',
+                xsec_token: 'tok-recover',
+                user: { user_id: authorId },
+              },
+            ],
+            has_more: false,
+            cursor: '',
+          },
+        },
+      });
+    };
+
+    const source = new XhsBrowserSource({
+      launcher,
+      minIntervalMs: 0,
+      maxIntervalMs: 0,
+    });
+    const page = await source.list(authorId, null);
+    expect(page.notes.map((n) => n.noteId)).toEqual(['recover_n1']);
+    expect(launcher.closeCalls).toBe(1);
+    expect(launcher.ensureTabCalls).toHaveLength(2);
+    expect(launcher.ensureTabCalls.every((c) => c.headless === true)).toBe(
+      true,
+    );
   });
 
   it('persists XhsSourceRouter mode and defaults to browser mode', async () => {

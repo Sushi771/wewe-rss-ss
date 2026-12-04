@@ -2162,6 +2162,7 @@ export class XhsSubscriptionService implements OnModuleInit {
       metadataSynced: t.metadataSynced,
       collectDetails: Boolean(t.collectDetails),
       metadataOnly: Boolean(t.metadataOnly),
+      incrementalOnly: Boolean(t.incrementalOnly),
       hasTaskFailure: Boolean(t.taskFailure),
       hasSourceFenceState: Boolean(
         t.sourceActive ||
@@ -3784,11 +3785,16 @@ export class XhsSubscriptionService implements OnModuleInit {
         if (mediaIncomplete && !t.code)
           t.code = 'XHS_MEDIA_NEEDS_DETAIL_REFRESH';
         if (basicIncomplete && !t.code) t.code = 'XHS_DETAIL_INCOMPLETE';
+        const effectiveHistoryExcluded = t.incrementalOnly
+          ? (t.historyExcludedIds ?? []).filter((id) =>
+              (t.newlyAddedIds ?? []).includes(id),
+            )
+          : (t.historyExcludedIds ?? []);
         if (
           t.state === 'completed' &&
           t.schedule?.phase === 'basic' &&
           t.collectDetails &&
-          t.historyExcludedIds?.length
+          effectiveHistoryExcluded.length
         ) {
           t.state = 'partial';
           t.code = 'XHS_SCHEDULE_HISTORY_REVIEW_REQUIRED';
@@ -3796,7 +3802,7 @@ export class XhsSubscriptionService implements OnModuleInit {
         t.message =
           t.state === 'completed' ? '处理完成' : '部分完成，请检查剩余项目。';
         if (t.code === 'XHS_SCHEDULE_HISTORY_REVIEW_REQUIRED')
-          t.message = `历史待核对：${t.historyExcludedIds!.length} 篇，其余基础采集已完成。`;
+          t.message = `历史待核对：${effectiveHistoryExcluded.length} 篇，其余基础采集已完成。`;
         if (t.metadataOnly && t.state === 'completed')
           t.message =
             '元数据同步完成（已更新发布时间与赞藏评数据，未自动下载正文与媒体）。';

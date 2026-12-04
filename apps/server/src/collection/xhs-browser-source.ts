@@ -294,6 +294,18 @@ export class XhsBrowserSource
     this.maxIntervalMs = options.maxIntervalMs ?? 5000;
     this.navigationTimeoutMs = options.navigationTimeoutMs ?? 20_000;
     this.now = options.now ?? (() => Date.now());
+    this.launcher.onExit?.(() => {
+      this.activeListAuthorId = null;
+      this.cachedFirstPage.clear();
+      if (
+        this.state === 'needs_login' ||
+        this.state === 'needs_verification' ||
+        this.state === 'ready'
+      ) {
+        this.state = 'idle';
+        this.lastErrorCode = null;
+      }
+    });
   }
 
   private access(token: string, source: string, originalUrl?: string): Access {
@@ -358,22 +370,56 @@ export class XhsBrowserSource
     return { loggedIn, needsVerification };
   }
 
-  private classifyApiStatus(capture: CapturedNetworkJson) {
+  private isTabDisconnectError(error: unknown): boolean {
+    if (!(error instanceof Error)) return false;
+    return /CDP connection|CDP session not connected|CDP timeout|Target closed|WebSocket/i.test(
+      error.message,
+    );
+  }
+
+  private async openInteractiveForPause(targetUrl?: string): Promise<void> {
+    const url =
+      targetUrl && /^https:\/\/www\.xiaohongshu\.com\//.test(targetUrl)
+        ? targetUrl
+        : XHS_HOME;
+    const tab = await this.launcher.ensureTab({
+      openUrl: url,
+      headless: false,
+      bringToFront: true,
+    });
+    const current = await tab.currentUrl().catch(() => '');
+    if (
+      targetUrl &&
+      /^https:\/\/www\.xiaohongshu\.com\//.test(targetUrl) &&
+      current !== url
+    ) {
+      await tab.navigate(url, this.navigationTimeoutMs).catch(() => {});
+    }
+    await tab.bringToFront();
+  }
+
+  private async classifyApiStatus(
+    capture: CapturedNetworkJson,
+    pageUrl?: string,
+  ) {
     const reason = redbookResponseReason(capture.status, capture.body);
     if (!reason) return;
     if (reason === 'authentication' || reason === 'permission') {
       this.state = 'needs_login';
       this.lastErrorCode = 'XHS_SOURCE_AUTHENTICATION_BLOCKED';
+      await this.openInteractiveForPause(pageUrl).catch(() => {});
       throw new XhsSubscriptionError('XHS_SOURCE_AUTHENTICATION_BLOCKED');
     }
     if (reason === 'verification' || reason === 'unknown_rejection') {
       this.state = 'needs_verification';
       this.lastErrorCode = 'XHS_SOURCE_VERIFICATION_BLOCKED';
+      await this.openInteractiveForPause(pageUrl).catch(() => {});
       throw new XhsSubscriptionError('XHS_SOURCE_VERIFICATION_BLOCKED');
     }
     if (reason === 'rate_limit') {
       this.state = 'needs_verification';
       this.lastErrorCode = 'XHS_SOURCE_RATE_LIMIT_BLOCKED';
+      await this.openInteractiveForPause(pageUrl).catch(() => {});
       throw new XhsSubscriptionError('XHS_SOURCE_RATE_LIMIT_BLOCKED');
     }
     throw new XhsSubscriptionError(
@@ -389,23 +435,53 @@ export class XhsBrowserSource
       this.lastErrorCode = 'XHS_SOURCE_UNCONFIGURED';
       throw new XhsSubscriptionError('XHS_SOURCE_UNCONFIGURED');
     }
-    const tab = await this.launcher.ensureTab({ openUrl: XHS_HOME });
+    const tab = await this.launcher.ensureTab({
+      openUrl: XHS_HOME,
+      headless: true,
+    });
     const inspected = await this.inspectTabSession(tab);
     if (inspected.needsVerification) {
       this.state = 'needs_verification';
       this.lastErrorCode = 'XHS_SOURCE_VERIFICATION_BLOCKED';
-      await tab.bringToFront();
+      await this.openInteractiveForPause().catch(() => {});
       throw new XhsSubscriptionError('XHS_SOURCE_VERIFICATION_BLOCKED');
     }
     if (!inspected.loggedIn) {
       this.state = 'needs_login';
       this.lastErrorCode = 'XHS_SESSION_REQUIRED';
-      await tab.bringToFront();
+      await this.openInteractiveForPause().catch(() => {});
       throw new XhsSubscriptionError('XHS_SESSION_REQUIRED');
     }
     this.state = 'ready';
     this.lastErrorCode = null;
     return tab;
+  }
+
+  private async withTabRecovery<T>(
+    signal: AbortSignal | undefined,
+    run: (tab: XhsBrowserTab) => Promise<T>,
+  ): Promise<T> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const tab = await this.ensureReadyTab(signal);
+      try {
+        return await run(tab);
+      } catch (error) {
+        if (
+          attempt === 0 &&
+          !signal?.aborted &&
+          this.isTabDisconnectError(error)
+        ) {
+          this.activeListAuthorId = null;
+          await this.launcher.close().catch(() => {});
+          continue;
+        }
+        if (this.isTabDisconnectError(error)) {
+          throw new XhsSubscriptionError('XHS_SOURCE_TRANSPORT_BLOCKED');
+        }
+        throw error;
+      }
+    }
+    throw new XhsSubscriptionError('XHS_SOURCE_TRANSPORT_BLOCKED');
   }
 
   async browserStatus(): Promise<XhsBrowserStatus> {
@@ -446,7 +522,7 @@ export class XhsBrowserSource
             ? '小红书需要手动完成官方安全验证，请打开浏览器窗口完成验证。'
             : this.state === 'needs_login'
               ? '尚未在独立浏览器窗口中登录小红书，请点击「打开浏览器登录」。'
-              : `已检测到 ${candidate.name}；点击「打开浏览器登录」或直接更新时将自动启动独立窗口。`,
+              : `已检测到 ${candidate.name}；日常更新将在后台静默运行，登录一次后关闭窗口也不会中断同步。`,
       };
     }
     const inspected = await this.inspectTabSession(tab);
@@ -460,6 +536,7 @@ export class XhsBrowserSource
       this.state = 'ready';
       this.lastErrorCode = null;
     }
+    const headless = this.launcher.isHeadless?.() ?? false;
     return {
       available: true,
       browserName: candidate.name,
@@ -471,10 +548,12 @@ export class XhsBrowserSource
       code: this.lastErrorCode,
       message:
         this.state === 'ready'
-          ? `已连接 ${candidate.name} 独立窗口并检测到有效登录态。`
+          ? headless
+            ? `后台静默浏览器（${candidate.name}）已就绪并检测到有效登录态。`
+            : `已连接 ${candidate.name} 窗口并检测到有效登录态（登录完成后可直接关闭窗口，后续将自动后台静默同步）。`
           : this.state === 'needs_verification'
             ? '小红书提示需要官方安全验证，请在弹出的浏览器窗口手动完成验证后刷新状态或点击继续更新。'
-            : '请在弹出的小红书浏览器窗口扫码完成登录，完成后点击「刷新状态」。',
+            : '请在弹出的小红书浏览器窗口扫码完成登录，完成后可直接关闭窗口或点击「刷新状态」。',
     };
   }
 
@@ -483,6 +562,7 @@ export class XhsBrowserSource
       url && /^https:\/\/www\.xiaohongshu\.com\//.test(url) ? url : XHS_HOME;
     const tab = await this.launcher.ensureTab({
       openUrl: targetUrl,
+      headless: false,
       bringToFront: true,
     });
     const current = await tab.currentUrl().catch(() => '');
@@ -631,18 +711,18 @@ export class XhsBrowserSource
     }
   }
 
-  private async checkPageAfterNavigation(tab: XhsBrowserTab) {
+  private async checkPageAfterNavigation(tab: XhsBrowserTab, pageUrl?: string) {
     const inspected = await this.inspectTabSession(tab);
     if (inspected.needsVerification) {
       this.state = 'needs_verification';
       this.lastErrorCode = 'XHS_SOURCE_VERIFICATION_BLOCKED';
-      await tab.bringToFront();
+      await this.openInteractiveForPause(pageUrl).catch(() => {});
       throw new XhsSubscriptionError('XHS_SOURCE_VERIFICATION_BLOCKED');
     }
     if (!inspected.loggedIn) {
       this.state = 'needs_login';
       this.lastErrorCode = 'XHS_SESSION_REQUIRED';
-      await tab.bringToFront();
+      await this.openInteractiveForPause(pageUrl).catch(() => {});
       throw new XhsSubscriptionError('XHS_SESSION_REQUIRED');
     }
   }
@@ -657,133 +737,134 @@ export class XhsBrowserSource
     const token = url.searchParams.get('xsec_token') ?? '';
     const source = url.searchParams.get('xsec_source') ?? '';
 
-    return this.enqueue(async () => {
-      const tab = await this.ensureReadyTab();
-      await this.pace();
+    return this.enqueue(() =>
+      this.withTabRecovery(undefined, async (tab) => {
+        await this.pace();
 
-      if (inputKind === 'profile') {
-        const authorId = checkedId(
-          url.pathname.split('/').filter(Boolean).pop(),
-        );
-        let capturedProfile: CapturedNetworkJson | null = null;
-        let capturedFirstList: CapturedNetworkJson | null = null;
-        const off = tab.watchNetworkJson(
-          (u) =>
-            u.includes('/api/sns/web/v1/user/otherinfo') ||
-            u.includes('/api/sns/web/v1/user_posted'),
-          (item) => {
-            if (item.url.includes('/api/sns/web/v1/user/otherinfo')) {
-              capturedProfile = item;
-            } else if (
-              item.url.includes('/api/sns/web/v1/user_posted') &&
-              item.url.includes(`user_id=${authorId}`) &&
-              !capturedFirstList
+        if (inputKind === 'profile') {
+          const authorId = checkedId(
+            url.pathname.split('/').filter(Boolean).pop(),
+          );
+          let capturedProfile: CapturedNetworkJson | null = null;
+          let capturedFirstList: CapturedNetworkJson | null = null;
+          const off = tab.watchNetworkJson(
+            (u) =>
+              u.includes('/api/sns/web/v1/user/otherinfo') ||
+              u.includes('/api/sns/web/v1/user_posted'),
+            (item) => {
+              if (item.url.includes('/api/sns/web/v1/user/otherinfo')) {
+                capturedProfile = item;
+              } else if (
+                item.url.includes('/api/sns/web/v1/user_posted') &&
+                item.url.includes(`user_id=${authorId}`) &&
+                !capturedFirstList
+              ) {
+                capturedFirstList = item;
+              }
+            },
+          );
+          try {
+            await tab.navigate(url.href, this.navigationTimeoutMs);
+            if (!capturedProfile) await sleep(800);
+          } finally {
+            off();
+          }
+          if (capturedProfile) {
+            await this.classifyApiStatus(capturedProfile, url.href);
+          }
+          await this.checkPageAfterNavigation(tab, url.href);
+          this.activeListAuthorId = authorId;
+          if (capturedFirstList) {
+            const listCap: CapturedNetworkJson = capturedFirstList;
+            const listData = unwrapApiData(listCap.body);
+            if (
+              listData &&
+              !redbookResponseReason(listCap.status, listCap.body)
             ) {
-              capturedFirstList = item;
+              this.cachedFirstPage.set(authorId, {
+                raw: listData,
+                capturedAt: this.now(),
+              });
             }
+          }
+          let rawProfile: unknown = capturedProfile
+            ? unwrapApiData((capturedProfile as CapturedNetworkJson).body)
+            : null;
+          if (!rawProfile) {
+            rawProfile = await tab
+              .evaluate<unknown>(INITIAL_PROFILE_EXPR, 5_000)
+              .catch(() => null);
+          }
+          if (!rawProfile) {
+            throw new XhsSubscriptionError('XHS_PROFILE_SCHEMA_UNRECOGNIZED');
+          }
+          const author = parseXhsProfile(rawProfile, authorId);
+          this.authors.set(authorId, this.access(token, source));
+          return { inputKind, author };
+        }
+
+        const noteId = checkedId(url.pathname.split('/').filter(Boolean).pop());
+        let capturedDetail: CapturedNetworkJson | null = null;
+        const off = tab.watchNetworkJson(
+          (u) => u.includes('/api/sns/web/v1/feed'),
+          (item) => {
+            if (!capturedDetail) capturedDetail = item;
           },
         );
         try {
           await tab.navigate(url.href, this.navigationTimeoutMs);
-          if (!capturedProfile) await sleep(800);
+          if (!capturedDetail) await sleep(800);
         } finally {
           off();
         }
-        if (capturedProfile) {
-          this.classifyApiStatus(capturedProfile);
+        if (capturedDetail) {
+          await this.classifyApiStatus(capturedDetail, url.href);
         }
-        await this.checkPageAfterNavigation(tab);
-        this.activeListAuthorId = authorId;
-        if (capturedFirstList) {
-          const listCap: CapturedNetworkJson = capturedFirstList;
-          const listData = unwrapApiData(listCap.body);
-          if (
-            listData &&
-            !redbookResponseReason(listCap.status, listCap.body)
-          ) {
-            this.cachedFirstPage.set(authorId, {
-              raw: listData,
-              capturedAt: this.now(),
-            });
-          }
-        }
-        let rawProfile: unknown = capturedProfile
-          ? unwrapApiData((capturedProfile as CapturedNetworkJson).body)
+        await this.checkPageAfterNavigation(tab, url.href);
+        let rawDetail: unknown = capturedDetail
+          ? unwrapApiData((capturedDetail as CapturedNetworkJson).body)
           : null;
-        if (!rawProfile) {
-          rawProfile = await tab
-            .evaluate<unknown>(INITIAL_PROFILE_EXPR, 5_000)
+        if (!rawDetail) {
+          rawDetail = await tab
+            .evaluate<unknown>(initialNoteDetailExpr(noteId), 5_000)
             .catch(() => null);
         }
-        if (!rawProfile) {
-          throw new XhsSubscriptionError('XHS_PROFILE_SCHEMA_UNRECOGNIZED');
+        const detailObj = record(rawDetail);
+        if (!Array.isArray(detailObj.items) || detailObj.items.length < 1) {
+          throw new XhsSubscriptionError('XHS_AUTHOR_MISMATCH');
         }
-        const author = parseXhsProfile(rawProfile, authorId);
-        this.authors.set(authorId, this.access(token, source));
+        const item = record(detailObj.items[0]);
+        const card = record(item.note_card);
+        const user = record(card.user);
+        if (item.id !== noteId || card.note_id !== noteId) {
+          throw new XhsSubscriptionError('XHS_AUTHOR_MISMATCH');
+        }
+        const authorId = checkedId(user.user_id);
+        if (
+          typeof user.nickname !== 'string' ||
+          !user.nickname.trim() ||
+          user.nickname.length > 120
+        ) {
+          throw new XhsSubscriptionError('XHS_AUTHOR_NAME_MISSING');
+        }
+        const author: XhsAuthor = {
+          id: authorId,
+          name: user.nickname.trim(),
+          profileUrl: `https://www.xiaohongshu.com/user/profile/${authorId}`,
+        };
+        const origUrl = sourceOriginalLink(raw, url, noteId);
+        if (token) {
+          this.tokens.set(
+            JSON.stringify([authorId, noteId]),
+            this.access(token, source || 'pc_share', origUrl),
+          );
+        }
+        if (!this.authors.has(authorId)) {
+          this.authors.set(authorId, this.access('', ''));
+        }
         return { inputKind, author };
-      }
-
-      const noteId = checkedId(url.pathname.split('/').filter(Boolean).pop());
-      let capturedDetail: CapturedNetworkJson | null = null;
-      const off = tab.watchNetworkJson(
-        (u) => u.includes('/api/sns/web/v1/feed'),
-        (item) => {
-          if (!capturedDetail) capturedDetail = item;
-        },
-      );
-      try {
-        await tab.navigate(url.href, this.navigationTimeoutMs);
-        if (!capturedDetail) await sleep(800);
-      } finally {
-        off();
-      }
-      if (capturedDetail) {
-        this.classifyApiStatus(capturedDetail);
-      }
-      await this.checkPageAfterNavigation(tab);
-      let rawDetail: unknown = capturedDetail
-        ? unwrapApiData((capturedDetail as CapturedNetworkJson).body)
-        : null;
-      if (!rawDetail) {
-        rawDetail = await tab
-          .evaluate<unknown>(initialNoteDetailExpr(noteId), 5_000)
-          .catch(() => null);
-      }
-      const detailObj = record(rawDetail);
-      if (!Array.isArray(detailObj.items) || detailObj.items.length < 1) {
-        throw new XhsSubscriptionError('XHS_AUTHOR_MISMATCH');
-      }
-      const item = record(detailObj.items[0]);
-      const card = record(item.note_card);
-      const user = record(card.user);
-      if (item.id !== noteId || card.note_id !== noteId) {
-        throw new XhsSubscriptionError('XHS_AUTHOR_MISMATCH');
-      }
-      const authorId = checkedId(user.user_id);
-      if (
-        typeof user.nickname !== 'string' ||
-        !user.nickname.trim() ||
-        user.nickname.length > 120
-      ) {
-        throw new XhsSubscriptionError('XHS_AUTHOR_NAME_MISSING');
-      }
-      const author: XhsAuthor = {
-        id: authorId,
-        name: user.nickname.trim(),
-        profileUrl: `https://www.xiaohongshu.com/user/profile/${authorId}`,
-      };
-      const origUrl = sourceOriginalLink(raw, url, noteId);
-      if (token) {
-        this.tokens.set(
-          JSON.stringify([authorId, noteId]),
-          this.access(token, source || 'pc_share', origUrl),
-        );
-      }
-      if (!this.authors.has(authorId)) {
-        this.authors.set(authorId, this.access('', ''));
-      }
-      return { inputKind, author };
-    });
+      }),
+    );
   }
 
   private mapListPayload(authorId: string, raw: unknown) {
@@ -845,14 +926,68 @@ export class XhsBrowserSource
         }
       }
 
-      const tab = await this.ensureReadyTab(signal);
-      await this.pace(signal);
+      return this.withTabRecovery(signal, async (tab) => {
+        await this.pace(signal);
 
-      if (cursor === null) {
-        const access = this.authors.get(authorId);
-        const profileUrl = access?.token
-          ? `https://www.xiaohongshu.com/user/profile/${authorId}?xsec_token=${encodeURIComponent(access.token)}${access.source ? `&xsec_source=${encodeURIComponent(access.source)}` : ''}`
-          : `https://www.xiaohongshu.com/user/profile/${authorId}`;
+        if (cursor === null) {
+          const access = this.authors.get(authorId);
+          const profileUrl = access?.token
+            ? `https://www.xiaohongshu.com/user/profile/${authorId}?xsec_token=${encodeURIComponent(access.token)}${access.source ? `&xsec_source=${encodeURIComponent(access.source)}` : ''}`
+            : `https://www.xiaohongshu.com/user/profile/${authorId}`;
+          let captured: CapturedNetworkJson | null = null;
+          let resolveCaptured!: () => void;
+          const gotResponse = new Promise<void>((resolve) => {
+            resolveCaptured = resolve;
+          });
+          const off = tab.watchNetworkJson(
+            (u) =>
+              u.includes('/api/sns/web/v1/user_posted') &&
+              u.includes(`user_id=${authorId}`),
+            (item) => {
+              if (!captured) {
+                captured = item;
+                resolveCaptured();
+              }
+            },
+          );
+          try {
+            await tab.navigate(profileUrl, this.navigationTimeoutMs);
+            if (!captured) {
+              await Promise.race([gotResponse, sleep(4_000, signal)]);
+            }
+          } finally {
+            off();
+          }
+          if (captured) {
+            await this.classifyApiStatus(captured, profileUrl);
+          }
+          await this.checkPageAfterNavigation(tab, profileUrl);
+          this.activeListAuthorId = authorId;
+          let rawList: unknown = captured
+            ? unwrapApiData((captured as CapturedNetworkJson).body)
+            : null;
+          if (!rawList) {
+            rawList = await tab
+              .evaluate<unknown>(initialNotesExpr(authorId), 5_000)
+              .catch(() => null);
+          }
+          if (!rawList) {
+            return { authorId, notes: [], nextCursor: null };
+          }
+          return this.mapListPayload(authorId, rawList);
+        }
+
+        // Page 2+: scroll the open creator profile page to trigger Xiaohongshu's next-page XHR.
+        const profileUrl = `https://www.xiaohongshu.com/user/profile/${authorId}`;
+        if (this.activeListAuthorId !== authorId) {
+          const current = await tab.currentUrl().catch(() => '');
+          if (!current.includes(`/user/profile/${authorId}`)) {
+            await tab.navigate(profileUrl, this.navigationTimeoutMs);
+            await this.checkPageAfterNavigation(tab, profileUrl);
+          }
+          this.activeListAuthorId = authorId;
+        }
+
         let captured: CapturedNetworkJson | null = null;
         let resolveCaptured!: () => void;
         const gotResponse = new Promise<void>((resolve) => {
@@ -870,84 +1005,29 @@ export class XhsBrowserSource
           },
         );
         try {
-          await tab.navigate(profileUrl, this.navigationTimeoutMs);
+          await tab.evaluate(
+            'window.scrollTo(0, document.body.scrollHeight)',
+            5_000,
+          );
+          await Promise.race([gotResponse, sleep(4_000, signal)]);
           if (!captured) {
-            await Promise.race([gotResponse, sleep(2_500, signal)]);
+            await tab.evaluate('window.scrollBy(0, 1200)', 5_000);
+            await Promise.race([gotResponse, sleep(3_000, signal)]);
           }
         } finally {
           off();
         }
-        if (captured) {
-          this.classifyApiStatus(captured);
+        if (!captured) {
+          await this.checkPageAfterNavigation(tab, profileUrl);
+          return { authorId, notes: [], nextCursor: null };
         }
-        await this.checkPageAfterNavigation(tab);
-        this.activeListAuthorId = authorId;
-        let rawList: unknown = captured
-          ? unwrapApiData((captured as CapturedNetworkJson).body)
-          : null;
-        if (!rawList) {
-          rawList = await tab
-            .evaluate<unknown>(initialNotesExpr(authorId), 5_000)
-            .catch(() => null);
-        }
+        await this.classifyApiStatus(captured, profileUrl);
+        const rawList = unwrapApiData((captured as CapturedNetworkJson).body);
         if (!rawList) {
           return { authorId, notes: [], nextCursor: null };
         }
         return this.mapListPayload(authorId, rawList);
-      }
-
-      // Page 2+: scroll the open creator profile page naturally to trigger Xiaohongshu's next-page XHR.
-      if (this.activeListAuthorId !== authorId) {
-        const current = await tab.currentUrl().catch(() => '');
-        if (!current.includes(`/user/profile/${authorId}`)) {
-          await tab.navigate(
-            `https://www.xiaohongshu.com/user/profile/${authorId}`,
-            this.navigationTimeoutMs,
-          );
-          await this.checkPageAfterNavigation(tab);
-        }
-        this.activeListAuthorId = authorId;
-      }
-
-      let captured: CapturedNetworkJson | null = null;
-      let resolveCaptured!: () => void;
-      const gotResponse = new Promise<void>((resolve) => {
-        resolveCaptured = resolve;
       });
-      const off = tab.watchNetworkJson(
-        (u) =>
-          u.includes('/api/sns/web/v1/user_posted') &&
-          u.includes(`user_id=${authorId}`),
-        (item) => {
-          if (!captured) {
-            captured = item;
-            resolveCaptured();
-          }
-        },
-      );
-      try {
-        await tab.evaluate(
-          'window.scrollTo({ top: document.body.scrollHeight, behavior: "smooth" })',
-          5_000,
-        );
-        await Promise.race([gotResponse, sleep(4_000, signal)]);
-        if (!captured) {
-          await tab.evaluate('window.scrollBy(0, 800)', 5_000);
-          await Promise.race([gotResponse, sleep(3_000, signal)]);
-        }
-      } finally {
-        off();
-      }
-      if (!captured) {
-        await this.checkPageAfterNavigation(tab);
-        return { authorId, notes: [], nextCursor: null };
-      }
-      this.classifyApiStatus(captured);
-      const rawList = unwrapApiData((captured as CapturedNetworkJson).body);
-      if (!rawList) {
-        return { authorId, notes: [], nextCursor: null };
-      }
-      return this.mapListPayload(authorId, rawList);
     });
   }
 
@@ -958,55 +1038,56 @@ export class XhsBrowserSource
   ): Promise<unknown> {
     checkedId(authorId);
     checkedId(noteId);
-    const tab = await this.ensureReadyTab(signal);
-    await this.pace(signal);
-    const access = this.tokens.get(JSON.stringify([authorId, noteId]));
-    const noteUrl =
-      access?.originalUrl ||
-      (access?.token
-        ? sourceUserPcLink(noteId, access.token)
-        : `https://www.xiaohongshu.com/explore/${noteId}`);
+    return this.withTabRecovery(signal, async (tab) => {
+      await this.pace(signal);
+      const access = this.tokens.get(JSON.stringify([authorId, noteId]));
+      const noteUrl =
+        access?.originalUrl ||
+        (access?.token
+          ? sourceUserPcLink(noteId, access.token)
+          : `https://www.xiaohongshu.com/explore/${noteId}`);
 
-    let captured: CapturedNetworkJson | null = null;
-    let resolveCaptured!: () => void;
-    const gotResponse = new Promise<void>((resolve) => {
-      resolveCaptured = resolve;
-    });
-    const off = tab.watchNetworkJson(
-      (u) => u.includes('/api/sns/web/v1/feed'),
-      (item) => {
+      let captured: CapturedNetworkJson | null = null;
+      let resolveCaptured!: () => void;
+      const gotResponse = new Promise<void>((resolve) => {
+        resolveCaptured = resolve;
+      });
+      const off = tab.watchNetworkJson(
+        (u) => u.includes('/api/sns/web/v1/feed'),
+        (item) => {
+          if (!captured) {
+            captured = item;
+            resolveCaptured();
+          }
+        },
+      );
+      try {
+        await tab.navigate(noteUrl, this.navigationTimeoutMs);
         if (!captured) {
-          captured = item;
-          resolveCaptured();
+          await Promise.race([gotResponse, sleep(4_000, signal)]);
         }
-      },
-    );
-    try {
-      await tab.navigate(noteUrl, this.navigationTimeoutMs);
-      if (!captured) {
-        await Promise.race([gotResponse, sleep(2_500, signal)]);
+      } finally {
+        off();
       }
-    } finally {
-      off();
-    }
-    if (captured) {
-      this.classifyApiStatus(captured);
-    }
-    await this.checkPageAfterNavigation(tab);
-    this.activeListAuthorId = null;
+      if (captured) {
+        await this.classifyApiStatus(captured, noteUrl);
+      }
+      await this.checkPageAfterNavigation(tab, noteUrl);
+      this.activeListAuthorId = null;
 
-    let raw: unknown = captured
-      ? unwrapApiData((captured as CapturedNetworkJson).body)
-      : null;
-    if (!raw) {
-      raw = await tab
-        .evaluate<unknown>(initialNoteDetailExpr(noteId), 5_000)
-        .catch(() => null);
-    }
-    if (!raw) {
-      throw new XhsSourceParseError('XHS_DETAIL_PARSE_FAILED');
-    }
-    return raw;
+      let raw: unknown = captured
+        ? unwrapApiData((captured as CapturedNetworkJson).body)
+        : null;
+      if (!raw) {
+        raw = await tab
+          .evaluate<unknown>(initialNoteDetailExpr(noteId), 5_000)
+          .catch(() => null);
+      }
+      if (!raw) {
+        throw new XhsSourceParseError('XHS_DETAIL_PARSE_FAILED');
+      }
+      return raw;
+    });
   }
 
   async basicDetailWithMedia(
@@ -1109,53 +1190,54 @@ export class XhsBrowserSource
   ) {
     checkedId(authorId);
     checkedId(noteId);
-    return this.enqueue(async () => {
-      const tab = await this.ensureReadyTab();
-      await this.pace();
-      const access = this.tokens.get(JSON.stringify([authorId, noteId]));
-      const noteUrl =
-        access?.originalUrl ||
-        (access?.token
-          ? sourceUserPcLink(noteId, access.token)
-          : `https://www.xiaohongshu.com/explore/${noteId}`);
-      const targetPath = rootId
-        ? '/api/sns/web/v2/comment/sub/page'
-        : '/api/sns/web/v2/comment/page';
-      let captured: CapturedNetworkJson | null = null;
-      let resolveCaptured!: () => void;
-      const gotResponse = new Promise<void>((resolve) => {
-        resolveCaptured = resolve;
-      });
-      const off = tab.watchNetworkJson(
-        (u) => u.includes(targetPath) && u.includes(`note_id=${noteId}`),
-        (item) => {
+    return this.enqueue(() =>
+      this.withTabRecovery(undefined, async (tab) => {
+        await this.pace();
+        const access = this.tokens.get(JSON.stringify([authorId, noteId]));
+        const noteUrl =
+          access?.originalUrl ||
+          (access?.token
+            ? sourceUserPcLink(noteId, access.token)
+            : `https://www.xiaohongshu.com/explore/${noteId}`);
+        const targetPath = rootId
+          ? '/api/sns/web/v2/comment/sub/page'
+          : '/api/sns/web/v2/comment/page';
+        let captured: CapturedNetworkJson | null = null;
+        let resolveCaptured!: () => void;
+        const gotResponse = new Promise<void>((resolve) => {
+          resolveCaptured = resolve;
+        });
+        const off = tab.watchNetworkJson(
+          (u) => u.includes(targetPath) && u.includes(`note_id=${noteId}`),
+          (item) => {
+            if (!captured) {
+              captured = item;
+              resolveCaptured();
+            }
+          },
+        );
+        try {
+          await tab.navigate(noteUrl, this.navigationTimeoutMs);
           if (!captured) {
-            captured = item;
-            resolveCaptured();
+            await Promise.race([gotResponse, sleep(4_000)]);
           }
-        },
-      );
-      try {
-        await tab.navigate(noteUrl, this.navigationTimeoutMs);
-        if (!captured) {
-          await Promise.race([gotResponse, sleep(3_000)]);
+        } finally {
+          off();
         }
-      } finally {
-        off();
-      }
-      if (!captured) {
-        await this.checkPageAfterNavigation(tab);
-        return { comments: [], nextCursor: null };
-      }
-      this.classifyApiStatus(captured);
-      const data = unwrapApiData((captured as CapturedNetworkJson).body);
-      if (!data) return { comments: [], nextCursor: null };
-      try {
-        return mapXhsComments(data, rootId ?? null);
-      } catch {
-        throw new XhsSourceParseError('XHS_COMMENT_PARSE_FAILED');
-      }
-    });
+        if (!captured) {
+          await this.checkPageAfterNavigation(tab, noteUrl);
+          return { comments: [], nextCursor: null };
+        }
+        await this.classifyApiStatus(captured, noteUrl);
+        const data = unwrapApiData((captured as CapturedNetworkJson).body);
+        if (!data) return { comments: [], nextCursor: null };
+        try {
+          return mapXhsComments(data, rootId ?? null);
+        } catch {
+          throw new XhsSourceParseError('XHS_COMMENT_PARSE_FAILED');
+        }
+      }),
+    );
   }
 
   async onModuleDestroy() {

@@ -638,7 +638,7 @@ export class XiaohongshuBatches {
         else if (
           task.state === 'partial' &&
           task.code === 'XHS_SCHEDULE_HISTORY_REVIEW_REQUIRED'
-        )
+        ) {
           receipt =
             (await readBatchHistoryReceipt(
               this.db,
@@ -646,7 +646,22 @@ export class XiaohongshuBatches {
               item.creator_id,
               item.operation_id,
             )) ?? null;
-        else if (
+          if (
+            !receipt &&
+            task.incrementalOnly &&
+            task.failed === 0 &&
+            task.remaining === 0 &&
+            !task.hasTaskFailure &&
+            !task.hasSourceFenceState &&
+            !task.sourceBlocked
+          ) {
+            receipt = {
+              status: 'complete',
+              added,
+              message: completeMessage,
+            };
+          }
+        } else if (
           task.collectDetails &&
           task.metadataOnly &&
           task.state === 'partial' &&

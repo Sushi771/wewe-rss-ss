@@ -250,8 +250,7 @@ export default function XhsSavedConnection() {
         <div>
           <h2 className="font-semibold">小红书采集通道与登录</h2>
           <p className="text-default-500 text-xs">
-            推荐使用本机独立浏览器窗口采集，遇官方验证可直接手动完成，无需反复抓取
-            Cookie。
+            推荐使用本机浏览器模式：扫码登录一次后可直接关闭窗口，日常更新全程在后台静默运行，仅需登录或官方验证时才弹出窗口。
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -286,7 +285,8 @@ export default function XhsSavedConnection() {
         <div className="space-y-3 rounded-md border p-3">
           <p className="text-default-500 text-xs">
             独立使用本机 {browser?.browserName || 'Edge / Chrome'}{' '}
-            专属目录保存登录态，不触碰日常浏览器 Cookie。
+            专属目录保存登录态，不触碰日常浏览器
+            Cookie；登录完成后可直接关闭浏览器窗口，后台静默采集会自动复用登录态。
           </p>
           {browser && (
             <p
