@@ -673,4 +673,30 @@ test('advancePersistentBatch resumes a paused batch by advancing once before con
   );
   assert.equal(stillPausedCalls, 1);
   assert.equal(stillPaused.state, 'paused');
+
+  const openBrowserBatch = parsePersistentCreatorBatch({
+    id: '66666666-6666-4666-8666-666666666666',
+    state: 'paused',
+    pauseDetail: {
+      code: 'XHS_SOURCE_SESSION_MISSING',
+      message: '请先在弹出的小红书浏览器窗口中扫码登录，登录完成后点击继续更新。',
+      canResume: true,
+      action: 'open_browser',
+    },
+    items: [],
+  });
+  assert.equal(openBrowserBatch.pauseDetail.action, 'open_browser');
+
+  const clearFenceBatch = parsePersistentCreatorBatch({
+    id: '77777777-7777-4777-8777-777777777777',
+    state: 'paused',
+    pauseDetail: {
+      code: 'XHS_SOURCE_HISTORY_REVIEW_REQUIRED',
+      message: '本地残留了历史风控锁定状态，点击「解除本地风控锁定」后即可继续更新。',
+      canResume: false,
+      action: 'clear_fence',
+    },
+    items: [],
+  });
+  assert.equal(clearFenceBatch.pauseDetail.action, 'clear_fence');
 });

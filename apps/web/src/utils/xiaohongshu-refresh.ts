@@ -14,6 +14,7 @@ export type PersistentCreatorBatch = {
     message: string;
     retryAfterMs?: number;
     canResume?: boolean;
+    action?: 'open_browser' | 'clear_fence';
   };
   items: Array<{
     position: number;
@@ -163,6 +164,9 @@ export function parsePersistentCreatorBatch(
         : {}),
       ...(typeof detail.canResume === 'boolean'
         ? { canResume: detail.canResume }
+        : {}),
+      ...(detail.action === 'open_browser' || detail.action === 'clear_fence'
+        ? { action: detail.action }
         : {}),
     };
   }

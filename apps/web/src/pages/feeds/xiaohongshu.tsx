@@ -620,6 +620,8 @@ export default function Xiaohongshu() {
   const createBatch = trpc.xiaohongshu.createRefreshBatch.useMutation();
   const advanceBatch = trpc.xiaohongshu.advanceRefreshBatch.useMutation();
   const stopBatch = trpc.xiaohongshu.stopRefreshBatch.useMutation();
+  const openXhsBrowser = trpc.xiaohongshu.openBrowser.useMutation();
+  const clearXhsFence = trpc.xiaohongshu.clearLocalFence.useMutation();
   const saveGroup = trpc.xiaohongshu.saveGroup.useMutation({ retry: false });
   const reorderGroups = trpc.xiaohongshu.reorderGroups.useMutation({
     retry: false,
@@ -1329,6 +1331,45 @@ export default function Xiaohongshu() {
     void advanceCurrentBatch(currentBatch, { resume: true }).catch((cause) => {
       toast.error(failureMessage(cause, '继续全部更新失败，请重试。'));
     });
+  };
+  const handleOpenXhsBrowser = () => {
+    void openXhsBrowser
+      .mutateAsync(undefined)
+      .then(() => {
+        void utils.xiaohongshu.capability.invalidate();
+        toast.info(
+          '已打开小红书独立浏览器窗口，请完成登录或验证后再继续更新。',
+        );
+      })
+      .catch((cause) => {
+        toast.error(
+          failureMessage(
+            cause,
+            '无法打开小红书浏览器窗口，请检查账号管理设置。',
+          ),
+        );
+      });
+  };
+  const handleClearLocalFence = () => {
+    void clearXhsFence
+      .mutateAsync()
+      .then(async () => {
+        void utils.xiaohongshu.capability.invalidate();
+        const currentBatch = batchRef.current;
+        if (currentBatch && currentBatch.state === 'paused') {
+          const refreshed = await utils.xiaohongshu.refreshBatchStatus
+            .fetch({ batchId: currentBatch.id })
+            .then(parsePersistentCreatorBatch)
+            .catch(() => null);
+          if (refreshed) rememberBatch(refreshed);
+        }
+        toast.success('已解除本地风控锁定，现在可以点击继续更新。');
+      })
+      .catch((cause) => {
+        toast.error(
+          failureMessage(cause, '解除本地锁定失败，请先停止进行中的任务。'),
+        );
+      });
   };
   const handleRefreshAll = () =>
     runScoped(batchStartingRef, setBatchStarting, async () => {
@@ -2107,6 +2148,35 @@ export default function Xiaohongshu() {
                   </Button>
                 ) : mayResumeTask(displayedTaskEntry.task) ? (
                   <>
+                    {(displayedTaskEntry.task.code ===
+                      'XHS_SOURCE_HISTORY_REVIEW_REQUIRED' ||
+                      displayedTaskEntry.task.code ===
+                        'XHS_SOURCE_RISK_REVIEW_REQUIRED') && (
+                      <Button
+                        size="sm"
+                        color="warning"
+                        variant="flat"
+                        isDisabled={clearXhsFence.isLoading}
+                        onPress={handleClearLocalFence}
+                      >
+                        解除本地风控锁定
+                      </Button>
+                    )}
+                    {(displayedTaskEntry.task.code ===
+                      'XHS_SOURCE_VERIFICATION_BLOCKED' ||
+                      displayedTaskEntry.task.code === 'XHS_SESSION_REQUIRED' ||
+                      displayedTaskEntry.task.code ===
+                        'XHS_SOURCE_AUTHENTICATION_BLOCKED') && (
+                      <Button
+                        size="sm"
+                        color="primary"
+                        variant="flat"
+                        isDisabled={openXhsBrowser.isLoading}
+                        onPress={handleOpenXhsBrowser}
+                      >
+                        打开小红书浏览器
+                      </Button>
+                    )}
                     <Button
                       size="sm"
                       variant="light"
@@ -2180,6 +2250,30 @@ export default function Xiaohongshu() {
                       查看该博主
                     </Button>
                   )}
+                {batch.state === 'paused' &&
+                  batch.pauseDetail?.action === 'open_browser' && (
+                    <Button
+                      size="sm"
+                      color="primary"
+                      variant="flat"
+                      isDisabled={openXhsBrowser.isLoading}
+                      onPress={handleOpenXhsBrowser}
+                    >
+                      打开小红书浏览器
+                    </Button>
+                  )}
+                {batch.state === 'paused' &&
+                  batch.pauseDetail?.action === 'clear_fence' && (
+                    <Button
+                      size="sm"
+                      color="warning"
+                      variant="flat"
+                      isDisabled={clearXhsFence.isLoading}
+                      onPress={handleClearLocalFence}
+                    >
+                      解除本地风控锁定
+                    </Button>
+                  )}
                 {(batch.state === 'paused' ||
                   (!activeReservedBatchItem && !batchAdvancing)) && (
                   <Button
@@ -2213,8 +2307,8 @@ export default function Xiaohongshu() {
               </p>
             )}
             <p className="py-1 text-xs text-neutral-500">
-              更新方式：查新笔记并补齐发布时间与互动数据（不下载正文和媒体，已有完整数据自动跳过）·
-              请求间隔：2–3 秒随机
+              更新方式：轻量增量查新，仅同步新增笔记及其发布时间与互动数据（新博主单次最多
+              100 篇，历史老帖请在单博主页按需补齐）
             </p>
             <ul className="space-y-1 py-1">
               {batch.items.map((item) => {

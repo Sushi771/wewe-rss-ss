@@ -231,6 +231,7 @@ export interface XhsSubscriptionSource {
     signal?: AbortSignal,
   ): Promise<XhsNormalizedCandidate>;
   hasBlockingSourceState?(): boolean;
+  isBrowserMode?(): boolean;
   sourceRiskStatus?(): Promise<{
     state: string;
     code: string | null;
@@ -241,6 +242,8 @@ export interface XhsSubscriptionSource {
 }
 type Task = XhsSubscriptionTask & {
   batchId?: string;
+  incrementalOnly?: boolean;
+  newlyAddedIds?: string[];
   schedule?: { round: string; phase: 'basic' | 'media'; batch?: number };
   scheduledContext?: {
     authorId: string;
@@ -412,6 +415,7 @@ const GLOBAL_XHS_STOP_CODES = new Set([
   'XHS_SOURCE_PERMISSION_BLOCKED',
   'XHS_SOURCE_SIGNATURE_BLOCKED',
   'XHS_SOURCE_RATE_LIMIT_BLOCKED',
+  'XHS_SOURCE_TRANSPORT_BLOCKED',
   'XHS_SOURCE_RISK_UNAVAILABLE',
   'XHS_SESSION_REQUIRED',
   'XHS_SESSION_CHANGED',
@@ -999,6 +1003,9 @@ export class XhsSubscriptionService implements OnModuleInit {
       return reject('XHS_SUBSCRIPTION_REQUIRED');
     return c;
   }
+  isBrowserMode(): boolean {
+    return this.source?.isBrowserMode?.() === true;
+  }
   async sourceRiskStatus() {
     if (this.source?.sourceRiskStatus) {
       return this.source.sourceRiskStatus();
@@ -1010,6 +1017,99 @@ export class XhsSubscriptionService implements OnModuleInit {
       endpoint: null as string | null,
       retryAfterMs: 0,
     };
+  }
+  async clearStaleLocalFence(): Promise<{
+    clearedTasks: number;
+    clearedMarkers: number;
+    riskReset: boolean;
+  }> {
+    await this.readyForMutation();
+    if (this.hasLocalSourceWork()) {
+      return reject('XHS_TASK_CONFLICT');
+    }
+    const activeTasks = await this.db.$queryRaw<
+      Array<{ id: string }>
+    >`SELECT id FROM xhs_subscription_tasks WHERE state IN ('queued', 'running') LIMIT 1`;
+    if (activeTasks.length) {
+      return reject('XHS_TASK_CONFLICT');
+    }
+    let clearedTasks = 0;
+    let clearedMarkers = 0;
+    await this.write(65536, async (tx) => {
+      const now = BigInt(Date.now());
+      await tx.$executeRaw`
+        INSERT INTO xhs_source_risk (id, state, code, owner, http_status, endpoint, updated_at)
+        VALUES ('source', 'clear', NULL, NULL, NULL, NULL, ${now})
+        ON CONFLICT(id) DO UPDATE SET
+          state = 'clear',
+          code = NULL,
+          owner = NULL,
+          http_status = NULL,
+          endpoint = NULL,
+          updated_at = ${now}
+      `;
+      const stoppedReserved = await tx.$queryRaw<
+        Array<{ operation_id: string }>
+      >`SELECT i.operation_id FROM xhs_refresh_batch_items i JOIN xhs_refresh_batches b ON b.id=i.batch_id WHERE b.state='stopped' AND i.state='reserved' AND i.operation_id IS NOT NULL`;
+      const stoppedReservedIds = new Set(
+        stoppedReserved.map((row) => row.operation_id),
+      );
+      const staleRows = await tx.$queryRaw<
+        Array<{ id: string; state: string; document: string }>
+      >`SELECT id,state,document FROM xhs_subscription_tasks WHERE state IN ('partial','blocked','failed','cancelled','completed')`;
+      for (const row of staleRows) {
+        let doc: any;
+        try {
+          doc = JSON.parse(row.document);
+        } catch {
+          continue;
+        }
+        if (!doc || typeof doc !== 'object' || Array.isArray(doc)) continue;
+        let dirty = false;
+        if (doc.sourceActive !== undefined) {
+          delete doc.sourceActive;
+          dirty = true;
+        }
+        if (doc.sourcePreflight !== undefined) {
+          delete doc.sourcePreflight;
+          dirty = true;
+        }
+        if (
+          Array.isArray(doc.sourceUnknowns) &&
+          doc.sourceUnknowns.length > 0
+        ) {
+          delete doc.sourceUnknowns;
+          dirty = true;
+        }
+        if (
+          stoppedReservedIds.has(row.id) &&
+          ['partial', 'blocked', 'failed'].includes(row.state) &&
+          doc.taskFailure?.dispatched !== false
+        ) {
+          doc.taskFailure = {
+            ...(doc.taskFailure && typeof doc.taskFailure === 'object'
+              ? doc.taskFailure
+              : {
+                  phase: doc.collectionStage ?? 'details',
+                  code: doc.code ?? 'XHS_TASK_CANCELLED',
+                  errorKind: 'Error',
+                }),
+            dispatched: false,
+          };
+          dirty = true;
+        }
+        if (dirty) {
+          await tx.$executeRaw`UPDATE xhs_subscription_tasks SET document=${JSON.stringify(doc)}, updated_at=${now} WHERE id=${row.id}`;
+          clearedTasks++;
+        }
+      }
+      clearedMarkers = await tx.$executeRaw`
+        DELETE FROM xhs_request_budgets
+        WHERE id LIKE 'xhs:dispatch-pending:unknown:%'
+           OR id LIKE 'xhs:dispatch-pending:task:%'
+      `;
+    });
+    return { clearedTasks, clearedMarkers, riskReset: true };
   }
   /** Reuse the recurring review lane; the durable batch id is the round identity. */
   async startBatchItem(input: {
@@ -1115,6 +1215,8 @@ export class XhsSubscriptionService implements OnModuleInit {
       kind: 'list',
       state: 'queued',
       batchId: input.batchId,
+      incrementalOnly: previous.incrementalOnly,
+      newlyAddedIds: previous.newlyAddedIds,
       resumedFromTaskId: previous.taskId,
       pageLimit: previous.pageLimit,
       collectDetails: previous.collectDetails,
@@ -1301,6 +1403,8 @@ export class XhsSubscriptionService implements OnModuleInit {
         undefined,
         { round: input.round, phase: 'basic' },
         batchItem,
+        batchItem ? true : undefined,
+        undefined,
         batchItem ? true : undefined,
       );
     return !batchItem && this.source?.withScheduledReview
@@ -1758,6 +1862,7 @@ export class XhsSubscriptionService implements OnModuleInit {
     batchItem?: { batchId: string; position: number; creatorId: string },
     metadataOnly?: boolean,
     localOnly?: boolean,
+    incrementalOnly?: boolean,
   ) {
     await this.readyForMutation();
     await assertChannelRunnable(
@@ -1805,6 +1910,8 @@ export class XhsSubscriptionService implements OnModuleInit {
       reuseCompleteCache: reuseCompleteCache ?? checkpoint?.reuseCompleteCache,
       basicOnly: basicOnly ?? checkpoint?.basicOnly,
       metadataOnly: metadataOnly ?? checkpoint?.metadataOnly,
+      incrementalOnly: incrementalOnly ?? checkpoint?.incrementalOnly,
+      newlyAddedIds: checkpoint?.newlyAddedIds,
       profileChecked: checkpoint?.profileChecked,
       basicResults: carriedBasicResults ?? checkpoint?.basicResults,
       cacheResults: carriedBasicResults
@@ -2741,8 +2848,11 @@ export class XhsSubscriptionService implements OnModuleInit {
         ) {
           t.collectionStage = 'details';
           const discovered = t.listedIds ?? [];
-          t.noteIds =
-            t.collectionScope === 'recent'
+          t.noteIds = t.incrementalOnly
+            ? [...new Set(t.newlyAddedIds ?? [])]
+                .filter((id) => discovered.includes(id))
+                .slice(0, 100)
+            : t.collectionScope === 'recent'
               ? discovered.slice(0, 30)
               : t.collectionScope === 'selected'
                 ? discovered.filter((id) => t.selectedIds?.includes(id))
@@ -4088,6 +4198,7 @@ export class XhsSubscriptionService implements OnModuleInit {
           if (!page.notes.length && page.nextCursor !== null)
             throw new XhsSubscriptionError('XHS_LIST_NO_PROGRESS');
           const pageIds = new Set<string>();
+          const pageAddedIds: string[] = [];
           let added = 0,
             skipped = 0;
           const next = await this.write(
@@ -4132,6 +4243,7 @@ export class XhsSubscriptionService implements OnModuleInit {
                       status: n.kind === 'video' ? 'video-skipped' : 'listed',
                     },
                   });
+                  pageAddedIds.push(id);
                   added++;
                 }
                 if (
@@ -4160,17 +4272,34 @@ export class XhsSubscriptionService implements OnModuleInit {
               const stopOnKnownPage =
                 isBatchTask &&
                 (!t.collectDetails || Boolean(t.basicOnly && t.metadataOnly));
+              const discoveredIds = new Set([...notes, ...pageIds]);
+              const nextNewlyAddedIds = [
+                ...new Set([...(t.newlyAddedIds ?? []), ...pageAddedIds]),
+              ];
               let reachedKnownPage =
                 stopOnKnownPage && pageIds.size > 0 && added === 0;
-              if (reachedKnownPage && t.collectDetails) {
-                const discoveredIds = new Set([...notes, ...pageIds]);
+              if (t.incrementalOnly) {
+                if (
+                  reachedKnownPage &&
+                  t.resumedFromTaskId &&
+                  nextNewlyAddedIds.some((id) => !discoveredIds.has(id))
+                ) {
+                  reachedKnownPage = false;
+                }
+              } else if (reachedKnownPage && t.collectDetails) {
                 reachedKnownPage = !(await this.creatorHasIncompleteMetadata(
                   tx,
                   creator.id,
                   discoveredIds,
                 ));
               }
-              const listFinished = page.nextCursor === null || reachedKnownPage;
+              const incrementalReachedCap =
+                Boolean(t.incrementalOnly) &&
+                (nextNewlyAddedIds.length >= 100 || seen.size + 1 >= 5);
+              const listFinished =
+                page.nextCursor === null ||
+                reachedKnownPage ||
+                incrementalReachedCap;
               await tx.xhsCreator.update({
                 where: { id: creator.id },
                 data: {
@@ -4183,6 +4312,9 @@ export class XhsSubscriptionService implements OnModuleInit {
                 total: t.total + pageIds.size,
                 completed: t.completed + added,
                 listedAdded: (t.listedAdded ?? 0) + added,
+                ...(t.incrementalOnly
+                  ? { newlyAddedIds: nextNewlyAddedIds }
+                  : {}),
                 skipped: t.skipped + skipped,
                 remaining: 0,
                 cursor: page.nextCursor,

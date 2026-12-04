@@ -37,6 +37,7 @@ import { XiaohongshuService } from '../collection/xiaohongshu.service';
 import { XhsSubscriptionService } from '../collection/xhs-subscription.service';
 import { XhsBatchSubscriptionService } from '../collection/xhs-batch-subscription.service';
 import { XhsSubscriptionRuntime } from '../collection/xhs-subscription-runtime';
+import { XhsSourceRouter } from '../collection/xhs-source-router';
 import { xhsPublicCode } from '../collection/xhs-subscription-errors';
 import { xhsNoteFilterSchema } from '@wewe-rss/shared';
 import { XhsEngagementService } from '../collection/xhs-engagement.service';
@@ -114,6 +115,7 @@ export class TrpcRouter {
     @Optional() private readonly xhsRuntime?: XhsSubscriptionRuntime,
     @Optional() private readonly xhsEngagement?: XhsEngagementService,
     @Optional() private readonly xhsBatch?: XhsBatchSubscriptionService,
+    @Optional() private readonly xhsSourceRouter?: XhsSourceRouter,
   ) {}
 
   private get xhs() {
@@ -1354,7 +1356,68 @@ export class TrpcRouter {
     resetSourceRisk: this.trpcService.protectedProcedure.mutation(
       async ({ ctx }) => {
         this.requireLocalXhsConnection(ctx);
+        this.xhsSourceRouter?.resetBrowserBlockState();
         return this.xhsRuntime!.resetSourceRisk();
+      },
+    ),
+    sourceMode: this.trpcService.protectedProcedure.query(async ({ ctx }) => {
+      this.requireLocalXhsAccess(ctx, true);
+      if (this.xhsSourceRouter) {
+        return this.xhsSourceRouter.status();
+      }
+      return { mode: 'protocol' as const, browser: null };
+    }),
+    setSourceMode: this.trpcService.protectedProcedure
+      .input(z.object({ mode: z.enum(['browser', 'protocol']) }).strict())
+      .mutation(async ({ input, ctx }) => {
+        this.requireLocalXhsAccess(ctx);
+        if (!this.xhsSourceRouter) {
+          throw new TRPCError({
+            code: 'PRECONDITION_FAILED',
+            message: 'XHS_RUNTIME_UNAVAILABLE',
+          });
+        }
+        this.xhsSourceRouter.setMode(input.mode);
+        return this.xhsSourceRouter.status();
+      }),
+    openBrowser: this.trpcService.protectedProcedure
+      .input(
+        z
+          .object({ url: z.string().max(2048).optional() })
+          .strict()
+          .optional(),
+      )
+      .mutation(async ({ input, ctx }) => {
+        this.requireLocalXhsAccess(ctx);
+        if (!this.xhsSourceRouter) {
+          throw new TRPCError({
+            code: 'PRECONDITION_FAILED',
+            message: 'XHS_RUNTIME_UNAVAILABLE',
+          });
+        }
+        return this.xhsSourceRouter.openBrowser(input?.url);
+      }),
+    closeBrowser: this.trpcService.protectedProcedure.mutation(
+      async ({ ctx }) => {
+        this.requireLocalXhsAccess(ctx);
+        if (!this.xhsSourceRouter) {
+          throw new TRPCError({
+            code: 'PRECONDITION_FAILED',
+            message: 'XHS_RUNTIME_UNAVAILABLE',
+          });
+        }
+        return this.xhsSourceRouter.closeBrowser();
+      },
+    ),
+    clearLocalFence: this.trpcService.protectedProcedure.mutation(
+      async ({ ctx }) => {
+        this.requireLocalXhsAccess(ctx);
+        const cleared = await this.xhsSubscriptions!.clearStaleLocalFence();
+        if (this.xhsRuntime) {
+          await this.xhsRuntime.resetSourceRisk().catch(() => undefined);
+        }
+        this.xhsSourceRouter?.resetBrowserBlockState();
+        return cleared;
       },
     ),
     sourceRequestBudget: this.trpcService.protectedProcedure
@@ -1414,8 +1477,36 @@ export class TrpcRouter {
           })
           .strict(),
       )
-      .mutation(({ input, ctx }) => {
+      .mutation(async ({ input, ctx }) => {
         this.requireLocalXhsConnection(ctx);
+        if (this.xhsSourceRouter?.isBrowserMode()) {
+          const note = await this.prismaService.xhsNote.findUnique({
+            where: { id: input.noteId },
+            select: { creator: { select: { externalAuthorId: true } } },
+          });
+          let tuple: unknown;
+          try {
+            tuple = JSON.parse(input.noteId);
+          } catch {
+            tuple = null;
+          }
+          if (
+            !note?.creator.externalAuthorId ||
+            !Array.isArray(tuple) ||
+            tuple.length !== 3 ||
+            typeof tuple[2] !== 'string'
+          ) {
+            return {
+              state: 'not_ready' as const,
+              code: 'XHS_ORIGINAL_LINK_NOT_READY' as const,
+            };
+          }
+          return this.xhsSourceRouter.prepareOriginalLink(
+            note.creator.externalAuthorId,
+            tuple[2],
+            input.refreshContext,
+          );
+        }
         return prepareXhsOriginalLink(
           this.prismaService,
           this.xhsRuntime!,
@@ -1497,6 +1588,11 @@ export class TrpcRouter {
       )
       .mutation(({ input, ctx }) => {
         this.requireLocalXhsConnection(ctx);
+        if (this.xhsSourceRouter?.isBrowserMode()) {
+          return this.xhsSourceOperation(() =>
+            this.xhsSubscriptions!.resolveSubscription({ url: input.url }),
+          );
+        }
         return this.xhsSourceOperation(() =>
           resolveXhsSubscriptionWithBudget(
             this.prismaService,
@@ -1577,10 +1673,17 @@ export class TrpcRouter {
         return this.xhsSubscriptions!.resumeTask(input);
       }),
     capability: this.trpcService.protectedProcedure.query(async () => {
-      await this.xhsRuntime?.waitForStartupRestore();
+      if (this.xhsSourceRouter) {
+        await this.xhsSourceRouter.waitForStartupRestore();
+      } else {
+        await this.xhsRuntime?.waitForStartupRestore();
+      }
       return {
         ...this.xhs.capability(),
         ...this.xhsSubscriptions?.capability(),
+        ...(this.xhsSourceRouter
+          ? { sourceMode: this.xhsSourceRouter.getMode() }
+          : {}),
       };
     }),
     list: this.trpcService.protectedProcedure
@@ -1650,7 +1753,8 @@ export class TrpcRouter {
           ...result,
           items: result.items.map(({ externalAuthorId, ...item }) => {
             let originalUrl: string | undefined;
-            if (this.xhsRuntime && externalAuthorId) {
+            const linkProvider = this.xhsSourceRouter ?? this.xhsRuntime;
+            if (linkProvider && externalAuthorId) {
               try {
                 const tuple = JSON.parse(item.id);
                 if (
@@ -1658,7 +1762,7 @@ export class TrpcRouter {
                   tuple.length === 3 &&
                   typeof tuple[2] === 'string'
                 ) {
-                  const cached = this.xhsRuntime.cachedOriginalLink(
+                  const cached = linkProvider.cachedOriginalLink(
                     externalAuthorId,
                     tuple[2],
                   );

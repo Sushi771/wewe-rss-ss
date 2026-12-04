@@ -1,4 +1,7 @@
+import * as path from 'node:path';
 import { XhsScheduledService } from '../collection/xhs-scheduled.service';
+import { XhsBrowserSource } from '../collection/xhs-browser-source';
+import { XhsSourceRouter } from '../collection/xhs-source-router';
 import {
   bindXhsFullHistoryRuntime,
   bindXhsSourceTotalBudget,
@@ -22,6 +25,20 @@ import {
   createLocalXhsSubscriptionRuntime,
   XhsSubscriptionRuntime,
 } from '../collection/xhs-subscription-runtime';
+
+function resolveXhsDataDir(): string {
+  const raw = process.env.DATABASE_URL ?? '';
+  const database = raw.startsWith('file:')
+    ? decodeURIComponent(raw.slice(5).split('?')[0])
+    : '';
+  if (database) {
+    const resolved = path.isAbsolute(database)
+      ? database
+      : path.resolve(process.cwd(), 'prisma', database);
+    return path.dirname(resolved);
+  }
+  return path.join(process.cwd(), 'data');
+}
 
 @Module({
   imports: [PrismaModule],
@@ -47,7 +64,27 @@ import {
         return runtime;
       },
     },
-    { provide: XHS_SUBSCRIPTION_SOURCE, useExisting: XhsSubscriptionRuntime },
+    {
+      provide: XhsBrowserSource,
+      useFactory: () =>
+        new XhsBrowserSource({
+          profileDir: path.join(resolveXhsDataDir(), 'xhs-browser-profile'),
+        }),
+    },
+    {
+      provide: XhsSourceRouter,
+      inject: [XhsBrowserSource, XhsSubscriptionRuntime],
+      useFactory: (
+        browser: XhsBrowserSource,
+        runtime: XhsSubscriptionRuntime,
+      ) =>
+        new XhsSourceRouter(
+          browser,
+          runtime,
+          path.join(resolveXhsDataDir(), 'xhs-source-mode.json'),
+        ),
+    },
+    { provide: XHS_SUBSCRIPTION_SOURCE, useExisting: XhsSourceRouter },
   ],
   exports: [
     TrpcService,
@@ -55,6 +92,8 @@ import {
     XiaohongshuService,
     XhsSubscriptionService,
     XhsSubscriptionRuntime,
+    XhsBrowserSource,
+    XhsSourceRouter,
   ],
 })
 export class TrpcModule {}

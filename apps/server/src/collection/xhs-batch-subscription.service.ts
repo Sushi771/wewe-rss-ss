@@ -4,7 +4,7 @@ import {
   taskDatabaseFor,
 } from './channel-task-control';
 import { databaseWritesAllowed, waitForStartupAudit } from '../startup-audit';
-import { Injectable, OnModuleInit } from '@nestjs/common';
+import { Injectable, OnModuleInit, Optional } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -15,6 +15,7 @@ import {
 import { sqliteWrites } from './sqlite-write-coordinator';
 import { XhsSubscriptionError, xhsPublicCode } from './xhs-subscription-errors';
 import { XhsSubscriptionRuntime } from './xhs-subscription-runtime';
+import { XhsSourceRouter } from './xhs-source-router';
 import { XhsSubscriptionService } from './xhs-subscription.service';
 import { resolveXhsSubscriptionWithBudget } from './xhs-source-request-policy';
 import { parseBatchInput } from './xhs-batch-input';
@@ -62,6 +63,7 @@ export class XhsBatchSubscriptionService implements OnModuleInit {
     private readonly db: PrismaService,
     private readonly runtime: XhsSubscriptionRuntime,
     private readonly subscriptions: XhsSubscriptionService,
+    @Optional() private readonly sourceRouter?: XhsSourceRouter,
   ) {}
 
   private write<T>(fn: (tx: Tx) => Promise<T>) {
@@ -455,26 +457,43 @@ export class XhsBatchSubscriptionService implements OnModuleInit {
       let inFlight = false;
       let resolutionComplete = false;
       try {
-        const result = await this.runtime.withBatchDispatch(
-          {
-            assertReady: (tx) => this.assertReady(id, item.index, tx),
-            isCancelled: () => active.cancelled,
-            onDispatch: () => {
+        const result = this.sourceRouter?.isBrowserMode()
+          ? await (async () => {
+              if (active.cancelled) return fail('XHS_TASK_CANCELLED');
               dispatched = true;
               inFlight = true;
-            },
-            onReceipt: () => {
-              inFlight = false;
-            },
-          },
-          () =>
-            resolveXhsSubscriptionWithBudget(
-              this.db,
-              this.runtime,
-              this.subscriptions,
-              { url, fixedErrors: true },
-            ),
-        );
+              try {
+                const resolved = await this.subscriptions.resolveSubscription(
+                  { url },
+                  { fixedErrors: true },
+                );
+                inFlight = false;
+                return resolved;
+              } catch (error) {
+                inFlight = false;
+                throw error;
+              }
+            })()
+          : await this.runtime.withBatchDispatch(
+              {
+                assertReady: (tx) => this.assertReady(id, item.index, tx),
+                isCancelled: () => active.cancelled,
+                onDispatch: () => {
+                  dispatched = true;
+                  inFlight = true;
+                },
+                onReceipt: () => {
+                  inFlight = false;
+                },
+              },
+              () =>
+                resolveXhsSubscriptionWithBudget(
+                  this.db,
+                  this.runtime,
+                  this.subscriptions,
+                  { url, fixedErrors: true },
+                ),
+            );
         resolutionComplete = true;
         const current = await this.read(this.db, id);
         const duplicate = current.items.find(

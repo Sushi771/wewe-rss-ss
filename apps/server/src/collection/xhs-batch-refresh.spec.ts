@@ -1126,7 +1126,7 @@ describe('Xiaohongshu batch refresh, early stop and randomized cooldown', () => 
       }
     });
 
-    it('backfills older notes with publishTime=0 and skips normalized legacy empty-string snapshots', async () => {
+    it('batch refresh stays incremental on known page 1 while single-creator refreshFull still backfills older notes with publishTime=0', async () => {
       const c1 = randomUUID();
       const a1 = 'author-backfill-1';
       await db.xhsCreator.create({
@@ -1340,13 +1340,35 @@ describe('Xiaohongshu batch refresh, early stop and randomized cooldown', () => 
           return current;
         };
 
+        // Batch refresh is incremental-only: once page 1 has no new notes, it stops
+        // immediately without paging into historical notes or backfilling old metadata.
         const first = await runBatch();
         expect(first.state).toBe('complete');
         expect(first.items[0].outcome).toMatchObject({
           status: 'complete',
           added: 0,
-          message: '补齐 1 篇数据',
         });
+        expect(listRequests).toEqual(['']);
+        expect(detailRequests).toEqual([]);
+
+        // Single-creator full metadata refresh still backfills older publishTime=0 notes
+        // and skips normalized legacy empty-string snapshots.
+        listRequests.length = 0;
+        detailRequests.length = 0;
+        const single = await service.refreshFull({
+          id: c1,
+          scope: 'all',
+          metadataOnly: true,
+          reuseCompleteCache: true,
+        });
+        for (let poll = 0; poll < 200; poll++) {
+          const t = await service.task({ taskId: single.taskId });
+          if (!['queued', 'running'].includes(t.state) && !t.settling) {
+            expect(t.state).toBe('completed');
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 10));
+        }
         expect(listRequests).toEqual(['', 'p2']);
         expect(detailRequests).toEqual(['bf-p2-missing']);
 
@@ -1370,14 +1392,6 @@ describe('Xiaohongshu batch refresh, early stop and randomized cooldown', () => 
           shares: 0,
           comments: 1,
         });
-
-        // Second run: all notes are now complete, so it stops on page 1 with 0 detail requests.
-        listRequests.length = 0;
-        detailRequests.length = 0;
-        const second = await runBatch();
-        expect(second.state).toBe('complete');
-        expect(listRequests).toEqual(['']);
-        expect(detailRequests).toEqual([]);
       } finally {
         runtime.onModuleDestroy();
         await db.$executeRawUnsafe('DELETE FROM xhs_refresh_batch_items');
@@ -1390,6 +1404,157 @@ describe('Xiaohongshu batch refresh, early stop and randomized cooldown', () => 
         await db.xhsCreator.deleteMany();
       }
     });
+
+    it('caps incremental batch refresh for a brand-new creator at 100 notes and 5 list pages', async () => {
+      const c1 = randomUUID();
+      const a1 = 'author-new-cap-1';
+      await db.xhsCreator.create({
+        data: {
+          id: c1,
+          externalAuthorId: a1,
+          profileUrl: `https://www.xiaohongshu.com/user/profile/${a1}`,
+          displayName: 'Brand New Creator',
+          enabled: true,
+        },
+      });
+
+      const listRequests: string[] = [];
+      const detailRequests: string[] = [];
+      const api = jest.fn(async (request: any) => {
+        const url = new URL(request.url);
+        if (url.pathname.endsWith('/user/otherinfo')) {
+          return {
+            status: 200,
+            url: request.url,
+            body: {
+              success: true,
+              code: 0,
+              data: { targetId: url.searchParams.get('target_user_id') },
+            },
+          };
+        }
+        if (url.pathname.endsWith('/api/sns/web/v1/feed')) {
+          const body =
+            typeof request.body === 'string'
+              ? JSON.parse(request.body)
+              : request.body;
+          const noteId = body?.source_note_id ?? '';
+          detailRequests.push(noteId);
+          return {
+            status: 200,
+            url: request.url,
+            body: {
+              success: true,
+              code: 0,
+              data: {
+                items: [
+                  {
+                    id: noteId,
+                    note_card: {
+                      note_id: noteId,
+                      type: 'normal',
+                      title: noteId,
+                      desc: 'desc',
+                      time: 1700000300000,
+                      user: { user_id: a1 },
+                      interact_info: {
+                        liked_count: '5',
+                        collected_count: '2',
+                        share_count: '1',
+                        comment_count: '0',
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        }
+        const cursor = url.searchParams.get('cursor') ?? '';
+        listRequests.push(cursor);
+        const pageIndex =
+          cursor === '' ? 0 : Number(cursor.replace('p', '')) - 1;
+        const start = pageIndex * 20;
+        const notes = Array.from(
+          { length: 20 },
+          (_, idx) => `cap-note-${start + idx + 1}`,
+        );
+        const next = pageIndex < 5 ? `p${pageIndex + 2}` : '';
+        return {
+          status: 200,
+          url: request.url,
+          body: {
+            success: true,
+            code: 0,
+            data: {
+              notes: notes.map((note_id) => ({
+                note_id,
+                display_title: note_id,
+                type: 'normal',
+                user: { user_id: a1 },
+                xsec_token: 'synthetic-token',
+              })),
+              has_more: Boolean(next),
+              cursor: next,
+            },
+          },
+        };
+      });
+
+      const runtime = new XhsSubscriptionRuntime({
+        enabled: () => true,
+        api,
+        requirePersistentRisk: false,
+        profileParser: (_raw, authorId) => ({
+          id: authorId,
+          name: authorId,
+          profileUrl: `https://www.xiaohongshu.com/user/profile/${authorId}`,
+        }),
+      });
+      await runtime.connectSession({
+        a1: 'synthetic-a1',
+        webSession: 'synthetic-session',
+      });
+      const service: any = new XhsSubscriptionService(db as any, runtime);
+      const batches = new XiaohongshuBatches(db as any, service);
+
+      try {
+        const batchId = randomUUID();
+        let current = await batches.create(batchId, [c1]);
+        for (let step = 0; step < 20 && current.state === 'running'; step++) {
+          current = await batches.advance(batchId);
+          const reserved = current.items.find(
+            (item) => item.state === 'reserved' && item.operationId,
+          );
+          if (reserved) {
+            for (let poll = 0; poll < 2000; poll++) {
+              const t = await service.task({ taskId: reserved.operationId! });
+              if (!['queued', 'running'].includes(t.state) && !t.settling) {
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 10));
+            }
+          }
+        }
+        expect(current.state).toBe('complete');
+        expect(listRequests).toEqual(['', 'p2', 'p3', 'p4', 'p5']);
+        expect(detailRequests).toHaveLength(100);
+        expect(current.items[0].outcome).toMatchObject({
+          status: 'complete',
+          added: 100,
+        });
+      } finally {
+        runtime.onModuleDestroy();
+        await db.$executeRawUnsafe('DELETE FROM xhs_refresh_batch_items');
+        await db.$executeRawUnsafe('DELETE FROM xhs_refresh_batches');
+        await db.$executeRawUnsafe('DELETE FROM xhs_refresh_jobs');
+        await db.$executeRawUnsafe('DELETE FROM xhs_subscription_tasks');
+        await db.$executeRawUnsafe('DELETE FROM xhs_metric_snapshots');
+        await db.$executeRawUnsafe('DELETE FROM xhs_request_budgets');
+        await db.xhsNote.deleteMany();
+        await db.xhsCreator.deleteMany();
+      }
+    }, 60000);
 
     it('settles isolated per-note detail parse failure as partial item and continues batch without pausing', async () => {
       const c1 = randomUUID(),

@@ -41,6 +41,7 @@ export type BatchPauseDetail = {
   message: string;
   retryAfterMs?: number;
   canResume?: boolean;
+  action?: 'open_browser' | 'clear_fence';
 };
 
 function formatCooldownWait(ms: number): string {
@@ -276,14 +277,34 @@ export class XiaohongshuBatches {
   }
 
   private async resolvePauseDetail(items: Item[]): Promise<BatchPauseDetail> {
+    const browserMode = this.xhs.isBrowserMode();
     const risk = await this.xhs.sourceRiskStatus();
     if (risk.state === 'blocked') {
-      if (risk.code === 'XHS_SOURCE_AUTHENTICATION_BLOCKED') {
+      if (
+        risk.code === 'XHS_SOURCE_AUTHENTICATION_BLOCKED' ||
+        risk.code === 'XHS_SESSION_REQUIRED'
+      ) {
+        return {
+          code: risk.code,
+          message: browserMode
+            ? '请在弹出的小红书浏览器窗口扫码完成登录，完成后点击「继续更新」。'
+            : '小红书登录已失效，请先在账号管理中重新登录后再点击继续更新。',
+          canResume: false,
+          ...(browserMode ? { action: 'open_browser' as const } : {}),
+        };
+      }
+      if (
+        browserMode &&
+        (risk.code === 'XHS_SOURCE_VERIFICATION_BLOCKED' ||
+          risk.code === 'XHS_SOURCE_RATE_LIMIT_BLOCKED' ||
+          risk.code === 'XHS_SOURCE_UNKNOWN_REJECTION_BLOCKED')
+      ) {
         return {
           code: risk.code,
           message:
-            '小红书登录已失效，请先在账号管理中重新登录后再点击继续更新。',
+            '小红书提示需要官方安全验证，请在弹出的浏览器窗口手动完成验证后点击「继续更新」。',
           canResume: false,
+          action: 'open_browser',
         };
       }
       if (risk.retryAfterMs > 0) {
@@ -298,8 +319,9 @@ export class XiaohongshuBatches {
       return {
         code: risk.code ?? undefined,
         message:
-          '存在待核对的历史来源状态，无法自动继续，请先检查账号或任务状态，或点击停止更新。',
+          '检测到历史风控或来源锁定，可点击「解除本地风控锁定」后重试，或点击停止更新。',
         canResume: false,
+        action: 'clear_fence',
       };
     }
     if (risk.state === 'pending') {
@@ -317,10 +339,20 @@ export class XiaohongshuBatches {
       try {
         const task = await this.xhs.batchTaskProgress(reserved.operation_id);
         if (
-          task.hasSourceFenceState ||
-          task.hasKnownAuthReviews ||
-          task.supersededByTaskId
+          task.code === 'XHS_SCHEDULE_SOURCE_BLOCKED' ||
+          task.code === 'XHS_SOURCE_HISTORY_REVIEW_REQUIRED' ||
+          task.code === 'XHS_SOURCE_RISK_REVIEW_REQUIRED' ||
+          task.hasSourceFenceState
         ) {
+          return {
+            code: task.code,
+            message:
+              '检测到旧任务残留的本地风控锁定，请点击「解除本地风控锁定」后再继续更新。',
+            canResume: false,
+            action: 'clear_fence',
+          };
+        }
+        if (task.hasKnownAuthReviews || task.supersededByTaskId) {
           return {
             code: task.code,
             message:
@@ -328,11 +360,37 @@ export class XiaohongshuBatches {
             canResume: false,
           };
         }
+        if (
+          browserMode &&
+          (task.code === 'XHS_SESSION_REQUIRED' ||
+            task.code === 'XHS_SOURCE_AUTHENTICATION_BLOCKED')
+        ) {
+          return {
+            code: task.code,
+            message:
+              '请在弹出的小红书浏览器窗口扫码完成登录，完成后点击「继续更新」。',
+            canResume: true,
+            action: 'open_browser',
+          };
+        }
+        if (
+          browserMode &&
+          (task.code === 'XHS_SOURCE_VERIFICATION_BLOCKED' ||
+            task.code === 'XHS_SOURCE_UNKNOWN_REJECTION_BLOCKED')
+        ) {
+          return {
+            code: task.code,
+            message:
+              '此前触发小红书官方验证已暂停，请在浏览器窗口确认已完成验证后点击「继续更新」。',
+            canResume: true,
+            action: 'open_browser',
+          };
+        }
         if (isGlobalXhsStopCode(task.code)) {
           return {
             code: task.code,
             message:
-              '此前因小红书访问受限已暂停，冷却已结束，可点击继续更新恢复剩余进度。',
+              '此前因小红书访问受限或网络异常已暂停，可点击继续更新恢复剩余进度。',
             canResume: true,
           };
         }
