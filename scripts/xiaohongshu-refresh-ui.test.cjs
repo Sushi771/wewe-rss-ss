@@ -544,4 +544,105 @@ test('batch progress helpers format active page, creator statuses and smooth pro
     }),
     '部分完成（失败 2 篇）',
   );
+  assert.equal(
+    formatBatchItemStatus(batch.items[1], null, 'paused'),
+    '已暂停',
+  );
+  assert.equal(
+    formatBatchItemStatus({
+      position: 1,
+      creatorId: 'creator-2',
+      operationId: 'op-partial-msg',
+      state: 'partial',
+      outcome: {
+        status: 'partial',
+        added: 0,
+        message: '补齐 12 篇数据，1 篇失败',
+        failureScope: 'article',
+        failedCount: 1,
+      },
+    }),
+    '部分完成（补齐 12 篇数据，1 篇失败）',
+  );
+});
+
+test('advancePersistentBatch resumes a paused batch by advancing once before continuing or stopping', async () => {
+  const { advancePersistentBatch } = moduleObject.exports;
+  const pausedBatch = {
+    id: '55555555-5555-4555-8555-555555555555',
+    state: 'paused',
+    items: [
+      { position: 0, creatorId: 'c1', operationId: 't1', state: 'reserved' },
+      { position: 1, creatorId: 'c2', operationId: null, state: 'queued' },
+    ],
+  };
+
+  let advanceCalls = 0;
+  const updates = [];
+  const resumed = await advancePersistentBatch(
+    pausedBatch,
+    async () => {
+      advanceCalls++;
+      if (advanceCalls === 1) {
+        return {
+          ...pausedBatch,
+          state: 'running',
+          items: [
+            {
+              position: 0,
+              creatorId: 'c1',
+              operationId: 't1',
+              state: 'partial',
+              outcome: {
+                status: 'partial',
+                added: 0,
+                failureScope: 'article',
+                failedCount: 1,
+              },
+            },
+            { position: 1, creatorId: 'c2', operationId: null, state: 'queued' },
+          ],
+        };
+      }
+      return {
+        ...pausedBatch,
+        state: 'running',
+        items: [
+          {
+            position: 0,
+            creatorId: 'c1',
+            operationId: 't1',
+            state: 'partial',
+            outcome: {
+              status: 'partial',
+              added: 0,
+              failureScope: 'article',
+              failedCount: 1,
+            },
+          },
+          { position: 1, creatorId: 'c2', operationId: 't2', state: 'reserved' },
+        ],
+      };
+    },
+    async () => pausedBatch,
+    () => false,
+    (next) => updates.push(next),
+  );
+  assert.equal(advanceCalls, 2);
+  assert.equal(updates.length, 2);
+  assert.equal(resumed.items[1].state, 'reserved');
+
+  let stillPausedCalls = 0;
+  const stillPaused = await advancePersistentBatch(
+    pausedBatch,
+    async () => {
+      stillPausedCalls++;
+      return pausedBatch;
+    },
+    async () => pausedBatch,
+    () => false,
+    () => {},
+  );
+  assert.equal(stillPausedCalls, 1);
+  assert.equal(stillPaused.state, 'paused');
 });

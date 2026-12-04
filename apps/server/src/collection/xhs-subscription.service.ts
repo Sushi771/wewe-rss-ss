@@ -425,6 +425,12 @@ function isGlobalXhsStopError(
   const code = xhsPublicCode(error, '');
   return GLOBAL_XHS_STOP_CODES.has(code);
 }
+export function isGlobalXhsStopCode(code?: string): boolean {
+  return Boolean(
+    code &&
+    (GLOBAL_XHS_STOP_CODES.has(code) || code === 'XHS_DOWNLOAD_BLOCKED'),
+  );
+}
 export function subscriptionUrl(raw: string) {
   try {
     return xhsPublicInputUrl(raw).href;
@@ -1881,6 +1887,13 @@ export class XhsSubscriptionService implements OnModuleInit {
       metadataSynced: t.metadataSynced,
       collectDetails: Boolean(t.collectDetails),
       metadataOnly: Boolean(t.metadataOnly),
+      hasTaskFailure: Boolean(t.taskFailure),
+      hasSourceFenceState: Boolean(
+        t.sourceActive ||
+        t.sourcePreflight ||
+        (Array.isArray(t.sourceUnknowns) && t.sourceUnknowns.length > 0),
+      ),
+      sourceBlocked: Boolean(this.source?.hasBlockingSourceState?.()),
     };
   }
   async isBasicTask(input: { taskId: string; creatorId: string }) {

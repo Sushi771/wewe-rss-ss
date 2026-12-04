@@ -2217,6 +2217,7 @@ export default function Xiaohongshu() {
                       {formatBatchItemStatus(
                         item,
                         isActive ? currentBatchTask : null,
+                        batch.state,
                       )}
                     </span>
                   </li>

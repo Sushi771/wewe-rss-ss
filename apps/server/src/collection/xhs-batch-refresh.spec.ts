@@ -2,7 +2,7 @@ import { withFixtureMigrationConnection } from '../../test/fixture-migration-con
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { PrismaClient } from '@prisma/client';
 import { splitSqliteStatements } from '../../../../scripts/sqlite-statements.cjs';
 import { XhsSourceRiskStore } from './xhs-source-risk-store';
@@ -1358,6 +1358,339 @@ describe('Xiaohongshu batch refresh, early stop and randomized cooldown', () => 
         comments: null,
       });
       expect(xhsExactCount('')).toBeNull();
+    });
+
+    it('settles per-note legacy sourceUnknowns rejection (partial without code) and continues batch', async () => {
+      const c1 = randomUUID(),
+        c2 = randomUUID();
+      const a1 = 'author-legacy-uk-1',
+        a2 = 'author-legacy-uk-2';
+      await db.xhsCreator.createMany({
+        data: [
+          {
+            id: c1,
+            externalAuthorId: a1,
+            profileUrl: `https://www.xiaohongshu.com/user/profile/${a1}`,
+            displayName: 'Legacy Unknown Creator 1',
+            enabled: true,
+          },
+          {
+            id: c2,
+            externalAuthorId: a2,
+            profileUrl: `https://www.xiaohongshu.com/user/profile/${a2}`,
+            displayName: 'Clean Creator 2',
+            enabled: true,
+          },
+        ],
+      });
+      const sha256 = (v: string) =>
+        createHash('sha256').update(v).digest('hex');
+      const fp = sha256(
+        JSON.stringify([c1, 'detail', sha256('c1-legacy-unknown'), sha256('')]),
+      );
+      const legacyTaskId = randomUUID();
+      await db.$executeRaw`INSERT INTO xhs_subscription_tasks(id,creator_id,state,document,updated_at) VALUES(${legacyTaskId},${c1},'partial',${JSON.stringify(
+        {
+          taskId: legacyTaskId,
+          creatorId: c1,
+          kind: 'list',
+          state: 'partial',
+          sourceUnknowns: [
+            {
+              marker: `xhs:dispatch-pending:unknown:${fp}`,
+              fingerprint: fp,
+              phase: 'detail',
+              targetHash: sha256('c1-legacy-unknown'),
+              cursorHash: sha256(''),
+              outcome: 'unknown',
+              classification: 'request-outcome-unknown',
+              taskId: legacyTaskId,
+              creatorId: c1,
+            },
+          ],
+        },
+      )},${BigInt(Date.now())})`;
+      await db.$executeRaw`INSERT INTO xhs_request_budgets(id,request_limit,used,next_at,interval_ms) VALUES('xhs:source-total',100,0,0,0) ON CONFLICT(id) DO UPDATE SET request_limit=100,used=0,next_at=0,interval_ms=0`;
+
+      const api = jest.fn(async (request: any) => {
+        const url = new URL(request.url);
+        if (url.pathname.endsWith('/user/otherinfo')) {
+          return {
+            status: 200,
+            url: request.url,
+            body: {
+              success: true,
+              code: 0,
+              data: { targetId: url.searchParams.get('target_user_id') },
+            },
+          };
+        }
+        if (url.pathname.endsWith('/api/sns/web/v1/feed')) {
+          const body =
+            typeof request.body === 'string'
+              ? JSON.parse(request.body)
+              : request.body;
+          const noteId = body?.source_note_id ?? '';
+          const authorId = noteId.startsWith('c1-') ? a1 : a2;
+          return {
+            status: 200,
+            url: request.url,
+            body: {
+              success: true,
+              code: 0,
+              data: {
+                items: [
+                  {
+                    id: noteId,
+                    note_card: {
+                      note_id: noteId,
+                      type: 'normal',
+                      title: noteId,
+                      desc: 'ok',
+                      time: 1700000400000,
+                      user: { user_id: authorId },
+                      interact_info: {
+                        liked_count: '4',
+                        collected_count: '1',
+                        share_count: '',
+                        comment_count: '0',
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        }
+        const userId = url.searchParams.get('user_id') ?? '';
+        const notes =
+          userId === a1 ? ['c1-legacy-unknown', 'c1-ok-note'] : ['c2-ok-note'];
+        return {
+          status: 200,
+          url: request.url,
+          body: {
+            success: true,
+            code: 0,
+            data: {
+              notes: notes.map((note_id) => ({
+                note_id,
+                display_title: note_id,
+                type: 'normal',
+                user: { user_id: userId },
+                xsec_token: 'synthetic-token',
+              })),
+              has_more: false,
+              cursor: '',
+            },
+          },
+        };
+      });
+
+      const runtime = new XhsSubscriptionRuntime({
+        enabled: () => true,
+        api,
+        requirePersistentRisk: true,
+        profileParser: (_raw, authorId) => ({
+          id: authorId,
+          name: authorId,
+          profileUrl: `https://www.xiaohongshu.com/user/profile/${authorId}`,
+        }),
+      });
+      runtime.bindRiskStore(new XhsSourceRiskStore(db as any));
+      bindXhsSourceTotalBudget(db as any, runtime);
+      bindXhsFullHistoryRuntime(db as any, runtime);
+      await runtime.connectSession({
+        a1: 'synthetic-a1',
+        webSession: 'synthetic-session',
+      });
+      const service: any = new XhsSubscriptionService(db as any, runtime);
+      const batches = new XiaohongshuBatches(db as any, service);
+
+      try {
+        const batchId = randomUUID();
+        let current = await batches.create(batchId, [c1, c2]);
+        for (let step = 0; step < 20 && current.state === 'running'; step++) {
+          current = await batches.advance(batchId);
+          const reserved = current.items.find(
+            (item) => item.state === 'reserved' && item.operationId,
+          );
+          if (reserved) {
+            for (let poll = 0; poll < 200; poll++) {
+              const t = await service.task({ taskId: reserved.operationId! });
+              if (!['queued', 'running'].includes(t.state) && !t.settling) {
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 10));
+            }
+          }
+        }
+        expect(current.state).toBe('complete');
+        expect(current.items.map((i) => i.state)).toEqual([
+          'partial',
+          'complete',
+        ]);
+        expect(current.items[0].outcome).toMatchObject({
+          status: 'partial',
+          added: 2,
+          failureScope: 'article',
+          failedCount: 1,
+          message: '新增 2 篇，补齐 1 篇数据，1 篇失败',
+        });
+        expect(current.items[1].outcome).toMatchObject({
+          status: 'complete',
+          added: 1,
+        });
+        const okNote = await db.xhsNote.findUnique({
+          where: { id: JSON.stringify(['xiaohongshu', 'note', 'c1-ok-note']) },
+        });
+        expect(okNote?.publishTime).toBe(1700000400);
+      } finally {
+        runtime.onModuleDestroy();
+        await db.$executeRawUnsafe('DELETE FROM xhs_refresh_batch_items');
+        await db.$executeRawUnsafe('DELETE FROM xhs_refresh_batches');
+        await db.$executeRawUnsafe('DELETE FROM xhs_refresh_jobs');
+        await db.$executeRawUnsafe('DELETE FROM xhs_subscription_tasks');
+        await db.$executeRawUnsafe('DELETE FROM xhs_metric_snapshots');
+        await db.$executeRawUnsafe('DELETE FROM xhs_request_budgets');
+        await db.xhsNote.deleteMany();
+        await db.xhsCreator.deleteMany();
+      }
+    });
+
+    it('unblocks subsequent batches after stopping a paused batch whose reserved task is terminal partial', async () => {
+      const c1 = randomUUID(),
+        c2 = randomUUID();
+      const a1 = 'author-partial-stop-1',
+        a2 = 'author-partial-stop-2';
+      await db.xhsCreator.createMany({
+        data: [
+          {
+            id: c1,
+            displayName: 'Partial Stop 1',
+            profileUrl: `https://www.xiaohongshu.com/user/profile/${a1}`,
+            externalAuthorId: a1,
+            enabled: true,
+          },
+          {
+            id: c2,
+            displayName: 'Partial Stop 2',
+            profileUrl: `https://www.xiaohongshu.com/user/profile/${a2}`,
+            externalAuthorId: a2,
+            enabled: true,
+          },
+        ],
+      });
+      await db.$executeRaw`INSERT INTO xhs_request_budgets(id,request_limit,used,next_at,interval_ms) VALUES('xhs:source-total',100,0,0,0) ON CONFLICT(id) DO UPDATE SET request_limit=100,used=0,next_at=0,interval_ms=0`;
+
+      const api = jest.fn(async (request: any) => {
+        const url = new URL(request.url);
+        if (url.pathname.endsWith('/user/otherinfo')) {
+          return {
+            status: 200,
+            url: request.url,
+            body: {
+              success: true,
+              code: 0,
+              data: { targetId: url.searchParams.get('target_user_id') },
+            },
+          };
+        }
+        return {
+          status: 200,
+          url: request.url,
+          body: {
+            success: true,
+            code: 0,
+            data: { notes: [], has_more: false, cursor: '' },
+          },
+        };
+      });
+
+      const runtime = new XhsSubscriptionRuntime({
+        enabled: () => true,
+        api,
+        requirePersistentRisk: true,
+        profileParser: (_raw, authorId) => ({
+          id: authorId,
+          name: authorId,
+          profileUrl: `https://www.xiaohongshu.com/user/profile/${authorId}`,
+        }),
+      });
+      runtime.bindRiskStore(new XhsSourceRiskStore(db as any));
+      bindXhsSourceTotalBudget(db as any, runtime);
+      bindXhsFullHistoryRuntime(db as any, runtime);
+      await runtime.connectSession({
+        a1: 'synthetic-a1',
+        webSession: 'synthetic-session',
+      });
+      const service: any = new XhsSubscriptionService(db as any, runtime);
+      const batches = new XiaohongshuBatches(db as any, service);
+
+      try {
+        const batch1 = randomUUID();
+        const task1 = scheduledTaskId(`batch/${batch1}`, c1, 'basic');
+        const partialDoc = {
+          schedule: { round: `batch/${batch1}`, phase: 'basic' },
+          taskId: task1,
+          creatorId: c1,
+          kind: 'list',
+          collectDetails: true,
+          basicOnly: true,
+          metadataOnly: true,
+          collectionScope: 'all',
+          collectionStage: 'details',
+          reuseCompleteCache: true,
+          state: 'partial',
+          noteIds: [JSON.stringify(['xiaohongshu', 'note', 'n1'])],
+          items: { [JSON.stringify(['xiaohongshu', 'note', 'n1'])]: 'failed' },
+          total: 1,
+          completed: 0,
+          skipped: 0,
+          failed: 1,
+          remaining: 0,
+          message: '部分完成，请检查剩余项目。',
+          historyExcludedIds: [],
+        };
+        await db.$executeRaw`INSERT INTO xhs_refresh_batches(id,state,created_at) VALUES(${batch1},'paused',${Date.now()})`;
+        await db.$executeRaw`INSERT INTO xhs_refresh_batch_items(batch_id,position,creator_id,operation_id,state) VALUES(${batch1},0,${c1},${task1},'reserved')`;
+        await db.$executeRaw`INSERT INTO xhs_refresh_batch_items(batch_id,position,creator_id,state) VALUES(${batch1},1,${c2},'queued')`;
+        await db.$executeRaw`INSERT INTO xhs_subscription_tasks(id,creator_id,state,document,updated_at) VALUES(${task1},${c1},'partial',${JSON.stringify(partialDoc)},${BigInt(Date.now())})`;
+
+        const stopped = await batches.stop(batch1);
+        expect(stopped.state).toBe('stopped');
+        expect(await readLegacyXhsSourceFence(db as any)).toEqual({
+          state: 'clear',
+        });
+
+        const batch2 = randomUUID();
+        let current = await batches.create(batch2, [c1, c2]);
+        for (let step = 0; step < 20 && current.state === 'running'; step++) {
+          current = await batches.advance(batch2);
+          const reserved = current.items.find(
+            (item) => item.state === 'reserved' && item.operationId,
+          );
+          if (reserved) {
+            for (let poll = 0; poll < 200; poll++) {
+              const t = await service.task({ taskId: reserved.operationId! });
+              if (!['queued', 'running'].includes(t.state) && !t.settling) {
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 10));
+            }
+          }
+        }
+        expect(current.state).toBe('complete');
+      } finally {
+        runtime.onModuleDestroy();
+        await db.$executeRawUnsafe('DELETE FROM xhs_refresh_batch_items');
+        await db.$executeRawUnsafe('DELETE FROM xhs_refresh_batches');
+        await db.$executeRawUnsafe('DELETE FROM xhs_refresh_jobs');
+        await db.$executeRawUnsafe('DELETE FROM xhs_subscription_tasks');
+        await db.$executeRawUnsafe('DELETE FROM xhs_metric_snapshots');
+        await db.$executeRawUnsafe('DELETE FROM xhs_request_budgets');
+        await db.xhsNote.deleteMany();
+        await db.xhsCreator.deleteMany();
+      }
     });
   });
 });

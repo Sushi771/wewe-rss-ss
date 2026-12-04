@@ -343,10 +343,14 @@ export function formatBatchToolbarHint(
 export function formatBatchItemStatus(
   item: PersistentCreatorBatch['items'][number],
   activeTask?: BatchTaskSnapshot | null,
+  batchState?: PersistentCreatorBatch['state'],
 ): string {
   if (item.state === 'queued') return '排队中';
   if (item.state === 'cancelled') return '已取消';
-  if (item.state === 'reserved') return formatBatchActiveStep(activeTask);
+  if (item.state === 'reserved') {
+    if (!activeTask && batchState === 'paused') return '已暂停';
+    return formatBatchActiveStep(activeTask);
+  }
   const outcome =
     item.outcome &&
     typeof item.outcome === 'object' &&
@@ -375,6 +379,13 @@ export function formatBatchItemStatus(
       ? outcome.failedCount
       : undefined;
   if (failedCount) {
+    if (
+      message &&
+      (message.includes('补齐') || message.includes('失败')) &&
+      message !== '部分完成，请检查剩余项目。'
+    ) {
+      return `部分完成（${message}）`;
+    }
     return added && added > 0
       ? `部分完成（新增 ${added} 篇，失败 ${failedCount} 篇）`
       : `部分完成（失败 ${failedCount} 篇）`;
@@ -391,7 +402,8 @@ export async function advancePersistentBatch<T extends PersistentCreatorBatch>(
 ): Promise<T> {
   let current = initial;
   for (let i = 0; i <= initial.items.length && !shouldStop(); i++) {
-    if (current.state !== 'running') break;
+    if (current.state !== 'running' && !(i === 0 && current.state === 'paused'))
+      break;
     const previous = JSON.stringify(current);
     const next = await advance(current.id);
     if (next.id !== current.id) throw new Error('批次身份不一致。');

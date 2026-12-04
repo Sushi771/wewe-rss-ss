@@ -300,7 +300,7 @@ async function isSettledStoppedBatchTask(db: LegacyXhsQuery, item: any) {
   if (
     row.id !== item.operation_id ||
     row.creator_id !== item.creator_id ||
-    !['blocked', 'cancelled', 'failed'].includes(row.state)
+    !['blocked', 'cancelled', 'failed', 'partial'].includes(row.state)
   )
     return false;
   let doc: any;
@@ -324,6 +324,8 @@ async function isSettledStoppedBatchTask(db: LegacyXhsQuery, item: any) {
     return false;
   return (
     row.state === 'cancelled' ||
+    (row.state === 'partial' &&
+      (doc.remaining === 0 || doc.taskFailure?.dispatched === false)) ||
     doc.code === 'XHS_SCHEDULE_SOURCE_BLOCKED' ||
     doc.taskFailure?.dispatched === false
   );

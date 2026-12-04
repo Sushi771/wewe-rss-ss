@@ -21,7 +21,10 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
 import { PrismaClient } from '@prisma/client';
-import { XhsSubscriptionService } from './xhs-subscription.service';
+import {
+  isGlobalXhsStopCode,
+  XhsSubscriptionService,
+} from './xhs-subscription.service';
 import { XhsSubscriptionError, xhsPublicCode } from './xhs-subscription-errors';
 
 type Item = {
@@ -451,22 +454,31 @@ export class XiaohongshuBatches {
               item.operation_id,
             )) ?? null;
         else if (
+          task.collectDetails &&
+          task.metadataOnly &&
           task.state === 'partial' &&
           task.remaining === 0 &&
           task.failed > 0 &&
-          [
-            'XHS_DETAIL_PARSE_FAILED',
-            'XHS_DETAIL_INCOMPLETE',
-            'XHS_LOCAL_PRE_DISPATCH_FAILED',
-          ].includes(task.code ?? '')
-        )
+          !task.hasTaskFailure &&
+          !task.hasSourceFenceState &&
+          !task.sourceBlocked &&
+          !isGlobalXhsStopCode(task.code) &&
+          task.code !== 'XHS_SCHEDULE_HISTORY_REVIEW_REQUIRED'
+        ) {
+          const partialMessage =
+            metadataSynced > 0
+              ? added > 0
+                ? `新增 ${added} 篇，补齐 ${metadataSynced} 篇数据，${task.failed} 篇失败`
+                : `补齐 ${metadataSynced} 篇数据，${task.failed} 篇失败`
+              : task.message || '部分笔记数据同步失败';
           receipt = {
             status: 'partial',
             added,
-            message: task.message || '部分笔记数据同步失败',
+            message: partialMessage,
             failureScope: 'article',
             failedCount: task.failed,
           };
+        }
       } catch {
         return this.status(id);
       }
